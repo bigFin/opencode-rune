@@ -79,6 +79,62 @@ pub struct Window {
     pub scale: f32,
     /// It holds the keyboard (`on_focus`): only then does it report what's seen as viewed.
     pub focused: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    composer_focus: std::cell::Cell<ComposerFocus>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Default)]
+enum ComposerFocus {
+    #[default]
+    Idle,
+    Pending,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum ComposerFocusEvent {
+    Activate,
+    Cancel,
+    Poll,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn step_composer_focus(s: &App, event: ComposerFocusEvent) -> bool {
+    let next = match event {
+        ComposerFocusEvent::Activate => ComposerFocus::Pending,
+        ComposerFocusEvent::Cancel | ComposerFocusEvent::Poll => ComposerFocus::Idle,
+    };
+    let previous = rune::Tracked::untracked(&s.window).composer_focus.replace(next);
+    matches!((previous, event), (ComposerFocus::Pending, ComposerFocusEvent::Poll))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn composer_focus_changed(s: &App, focused: bool) {
+    step_composer_focus(s, if focused { ComposerFocusEvent::Activate } else { ComposerFocusEvent::Cancel });
+}
+
+/// Input in the activation's batch may have requested its own focus change for the next commit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn cancel_composer_focus(s: &App) {
+    step_composer_focus(s, ComposerFocusEvent::Cancel);
+}
+
+/// Follow the activation's input batch so the click that focused the window can claim a control
+/// first. Like Desktop's session autofocus (`packages/app/src/session/composer/focus.tsx`), the
+/// prompt gets focus only when the user hasn't given it to another control.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn poll_composer_focus(s: &App, tx: &mut rune::Tx) {
+    if step_composer_focus(s, ComposerFocusEvent::Poll)
+        && tx.focused().is_none()
+        && s.fixture_run.stage.is_none()
+        && !s.window.is_settings()
+        && s.kernel.overlays.is_empty()
+        && !s.kernel.slots.get(&crate::add_menu::ADD_MENU).open()
+        && crate::auto_focus_composer(tx)
+        && s.takes_stray_keys()
+    {
+        tx.focus("prompt", false);
+    }
 }
 
 impl Window {

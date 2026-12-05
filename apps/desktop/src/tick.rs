@@ -187,6 +187,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if s.fixture_run.stage.is_some_and(|st| st.watch()) {
         s.composer.focused = false;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    windows::poll_composer_focus(s, tx);
     let scheduler = s.kernel.scheduler.clone();
     let perf_spans = crate::shell::perf::active_span_handle(s);
     crate::panels::state::flight::begin_poll(s);
