@@ -59,6 +59,9 @@ binding and explains unavailable replay. This picker does not implement a
 composer or any prompt send. Cancel discards the picker result; it cannot undo
 an already-dispatched restore.
 
+See [the native read-only integration gate](RUNE-READ-ONLY.md) for the staged
+session read model and the route, composer, and shortcut wiring that remains.
+
 ## Run the recording fixtures
 
 From the Rune repository root, with Node.js 22 or newer:

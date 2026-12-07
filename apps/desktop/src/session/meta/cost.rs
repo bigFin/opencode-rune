@@ -174,6 +174,7 @@ pub(crate) fn session_info_eq(a: &SessionInfo, b: &SessionInfo) -> bool {
         archived,
         metadata,
         browser,
+        read_marker,
     } = a;
     *id == b.id
         && *parent == b.parent
@@ -193,4 +194,5 @@ pub(crate) fn session_info_eq(a: &SessionInfo, b: &SessionInfo) -> bool {
         && *archived == b.archived
         && *metadata == b.metadata
         && *browser == b.browser
+        && *read_marker == b.read_marker
 }

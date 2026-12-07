@@ -22,6 +22,7 @@ mod parse;
 mod pending;
 mod plugin;
 pub mod preview;
+mod session_access;
 mod tool;
 mod transcript;
 pub mod turn;
@@ -41,6 +42,7 @@ pub use parse::{parse_message, parse_message_owned, parse_messages, parse_messag
 use parse::tool_title;
 pub use pending::{Field, FieldKind, FieldOption, Pending, parse_form, parse_permission};
 pub use plugin::{PluginFeatures, PluginInfo, PluginSource, PluginState, SkillInfo, parse_plugin, parse_plugins, parse_skill, parse_skills, plugin_labels};
+pub use session_access::{ComposerAccess, SessionAccess, SessionReadMarker, SessionReadPolicy, SessionReadTicket};
 pub use tool::{shell_message, tool_error, tool_error_metadata, tool_output, tool_ran};
 use tool::{keep_tool_error, keep_tool_output, keep_tool_output_owned, keep_tool_ran, replace_tool_metadata};
 pub use transcript::{Transcript, UNSEEN};
@@ -223,6 +225,8 @@ pub struct SessionInfo {
     pub metadata: Value,
     /// Whether a desktop holds the session's browser.
     pub browser: BrowserGrant,
+    /// Experimental read projection. A list row is not proof of composer access.
+    pub read_marker: SessionReadMarker,
 }
 
 /// Whether a desktop holds a session's browser: the server writes a grant into the session's

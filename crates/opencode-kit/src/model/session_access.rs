@@ -1,0 +1,331 @@
+//! Session projection and composer access policy for the opener-only external restore.
+//! A cached row may withhold access, but only an authoritative GET can clear an adopted view.
+
+use serde_json::Value;
+
+/// Marker on any server record, including a list row. Absence is not proof of writability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SessionReadMarker {
+    /// A synthesized or saved row that never carried the wire projection.
+    #[default]
+    Unread,
+    Omitted,
+    ReadOnly,
+    Unrecognized,
+}
+
+impl SessionReadMarker {
+    pub fn from_record(record: &Value) -> Self {
+        if !record.is_object() {
+            return Self::Unrecognized;
+        }
+        match record.get("experimental") {
+            None => Self::Omitted,
+            Some(value) if value.get("readOnly") == Some(&Value::Bool(true)) => Self::ReadOnly,
+            Some(_) => Self::Unrecognized,
+        }
+    }
+}
+
+/// Applies only to this server connection. An absent marker, a catalog response and a version
+/// string alone do not qualify a server: older builds can already create wrappers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionReadPolicy {
+    /// Ordinary preexisting views on an unqualified server keep their normal behavior,
+    /// except when a marker is seen.
+    Legacy,
+    /// Explicitly adopted view; protect it even if the selected server cannot confirm omission.
+    AdoptedUnqualified,
+    /// Adopted view on a server independently known to supply this read projection.
+    AdoptedQualified,
+}
+
+/// This is one route or connection attempt, not just a session ID. The caller issues a new
+/// generation before the first frame on a reopen, route change or connection replacement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionReadTicket<Server> {
+    pub server: Server,
+    pub session_id: String,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerAccess {
+    Legacy,
+    Checking,
+    Writable,
+    ReadOnly,
+    Unverified,
+}
+
+impl ComposerAccess {
+    pub fn allows_composer(self) -> bool {
+        matches!(self, Self::Legacy | Self::Writable)
+    }
+}
+
+enum Phase {
+    Awaiting {
+        policy: SessionReadPolicy,
+        cached: SessionReadMarker,
+    },
+    Settled(ComposerAccess),
+}
+
+/// Pure view guard. Wire routing, ticket generation, persistence, and mutation gates are owned
+/// by the caller, which must check access at both render and action time.
+pub struct SessionAccess<Server> {
+    ticket: SessionReadTicket<Server>,
+    phase: Phase,
+}
+
+impl<Server: Eq> SessionAccess<Server> {
+    pub fn begin(
+        ticket: SessionReadTicket<Server>,
+        policy: SessionReadPolicy,
+        cached: SessionReadMarker,
+    ) -> Self {
+        Self {
+            ticket,
+            phase: Phase::Awaiting { policy, cached },
+        }
+    }
+
+    pub fn access(&self) -> ComposerAccess {
+        match self.phase {
+            Phase::Awaiting {
+                policy: SessionReadPolicy::Legacy,
+                cached,
+            } if matches!(
+                cached,
+                SessionReadMarker::Unread | SessionReadMarker::Omitted
+            ) =>
+            {
+                ComposerAccess::Legacy
+            }
+            Phase::Awaiting { .. } => ComposerAccess::Checking,
+            Phase::Settled(access) => access,
+        }
+    }
+
+    /// Apply a successful exact `GET /api/session/:sessionID` body for this ticket, or `None`
+    /// for transport/non-success. List, SSE, and cached data must never be supplied here.
+    /// Returns false for another server, session, generation, or a duplicate completion.
+    pub fn complete_get(
+        &mut self,
+        ticket: &SessionReadTicket<Server>,
+        body: Option<&Value>,
+    ) -> bool {
+        if &self.ticket != ticket {
+            return false;
+        }
+        let Phase::Awaiting { policy, cached } = self.phase else {
+            return false;
+        };
+        let marker = body.and_then(|json| get_marker(json, &ticket.session_id));
+        let access = match (marker, policy, cached) {
+            (Some(SessionReadMarker::ReadOnly), _, _) => ComposerAccess::ReadOnly,
+            (_, _, SessionReadMarker::ReadOnly) => ComposerAccess::Unverified,
+            (Some(SessionReadMarker::Omitted), SessionReadPolicy::AdoptedQualified, _) => {
+                ComposerAccess::Writable
+            }
+            (
+                Some(SessionReadMarker::Omitted) | None,
+                SessionReadPolicy::Legacy,
+                SessionReadMarker::Unread | SessionReadMarker::Omitted,
+            ) => ComposerAccess::Legacy,
+            _ => ComposerAccess::Unverified,
+        };
+        self.phase = Phase::Settled(access);
+        true
+    }
+}
+
+fn nonblank(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| !text.trim().is_empty())
+}
+
+fn get_marker(body: &Value, id: &str) -> Option<SessionReadMarker> {
+    // Unlike the lenient display parser, recognize the get envelope and required fields, so a
+    // flat legacy record, list, or partial reply cannot clear the gate on marker omission.
+    let data = body.get("data")?;
+    let tokens = &data["tokens"];
+    let time = &data["time"];
+    if id.trim().is_empty()
+        || data["id"].as_str()? != id
+        || !nonblank(&data["projectID"])
+        || !nonblank(&data["location"]["directory"])
+        || !data["cost"].is_number()
+        || !time["created"].is_i64()
+        || !time["updated"].is_i64()
+        || !["input", "output", "reasoning"]
+            .iter()
+            .all(|key| tokens[*key].is_number())
+        || !["read", "write"]
+            .iter()
+            .all(|key| tokens["cache"][*key].is_number())
+    {
+        return None;
+    }
+    Some(SessionReadMarker::from_record(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ComposerAccess::{Checking, Unverified, Writable};
+    use super::SessionReadMarker::{Omitted, ReadOnly, Unread, Unrecognized};
+    use super::SessionReadPolicy::{AdoptedQualified, AdoptedUnqualified, Legacy as Preexisting};
+    use super::{ComposerAccess, SessionAccess, SessionReadMarker, SessionReadTicket};
+    use serde_json::{Value, json};
+
+    fn ticket(
+        server: &'static str,
+        id: &'static str,
+        generation: u64,
+    ) -> SessionReadTicket<&'static str> {
+        SessionReadTicket {
+            server,
+            session_id: id.to_owned(),
+            generation,
+        }
+    }
+
+    fn info() -> Value {
+        json!({ "data": {
+            "id": "ses_local",
+            "projectID": "project-fixture",
+            "location": { "directory": "/fixture" },
+            "cost": 0,
+            "time": { "created": 100, "updated": 100 },
+            "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+        } })
+    }
+
+    fn marker(field: Value) -> Value {
+        let mut body = info();
+        body["data"]["experimental"] = field;
+        body
+    }
+
+    #[test]
+    fn parses_projected_marker_not_omission_or_legacy_defaults() {
+        assert_eq!(SessionReadMarker::default(), Unread);
+        assert_eq!(SessionReadMarker::from_record(&info()["data"]), Omitted);
+        assert_eq!(
+            SessionReadMarker::from_record(&marker(json!({"readOnly": true}))["data"]),
+            ReadOnly
+        );
+        for bad in [
+            Value::Null,
+            json!({}),
+            json!({"readOnly": false}),
+            json!({"readOnly": "true"}),
+        ] {
+            assert_eq!(
+                SessionReadMarker::from_record(&marker(bad)["data"]),
+                Unrecognized
+            );
+        }
+    }
+
+    #[test]
+    fn adopted_first_frame_waits_even_with_cached_omission_then_qualified_get_enables() {
+        let t = ticket("a", "ses_local", 1);
+        for cached in [Unread, Omitted, Unrecognized] {
+            let mut gate = SessionAccess::begin(t.clone(), AdoptedQualified, cached);
+            assert_eq!(gate.access(), Checking);
+            assert!(!gate.access().allows_composer());
+            assert!(gate.complete_get(&t, Some(&info())));
+            assert_eq!(gate.access(), Writable);
+            assert!(gate.access().allows_composer());
+        }
+    }
+
+    #[test]
+    fn fresh_positive_get_blocks_even_when_cached_row_omitted_and_reopen_starts_protected() {
+        let t = ticket("a", "ses_local", 1);
+        let read = marker(json!({"readOnly": true}));
+        for policy in [Preexisting, AdoptedQualified, AdoptedUnqualified] {
+            let mut gate = SessionAccess::begin(t.clone(), policy, Omitted);
+            assert!(gate.complete_get(&t, Some(&read)));
+            assert_eq!(gate.access(), ComposerAccess::ReadOnly);
+            assert!(!gate.access().allows_composer());
+            assert!(!gate.complete_get(&t, Some(&info())));
+        }
+        let reopened = ticket("a", "ses_local", 2);
+        let mut gate = SessionAccess::begin(reopened.clone(), AdoptedQualified, ReadOnly);
+        assert_eq!(gate.access(), Checking);
+        assert!(gate.complete_get(&reopened, Some(&info())));
+        assert_eq!(gate.access(), Unverified);
+    }
+
+    #[test]
+    fn unqualified_adopted_omission_is_protected_but_preexisting_legacy_stays_enabled() {
+        let t = ticket("a", "ses_local", 1);
+        let mut adopted = SessionAccess::begin(t.clone(), AdoptedUnqualified, Unread);
+        assert_eq!(adopted.access(), Checking);
+        assert!(adopted.complete_get(&t, Some(&info())));
+        assert_eq!(adopted.access(), Unverified);
+        for reply in [None, Some(info())] {
+            let mut legacy = SessionAccess::begin(t.clone(), Preexisting, Unread);
+            assert!(legacy.access().allows_composer());
+            assert!(legacy.complete_get(&t, reply.as_ref()));
+            assert!(legacy.access().allows_composer());
+        }
+    }
+
+    #[test]
+    fn wrong_server_session_and_generation_do_not_complete_current_read() {
+        let current = ticket("a", "ses_local", 7);
+        let mut gate = SessionAccess::begin(current.clone(), AdoptedQualified, Omitted);
+        for stale in [
+            ticket("b", "ses_local", 7),
+            ticket("a", "ses_other", 7),
+            ticket("a", "ses_local", 6),
+        ] {
+            assert!(!gate.complete_get(&stale, Some(&info())));
+            assert_eq!(gate.access(), Checking);
+        }
+        assert!(gate.complete_get(&current, Some(&info())));
+        assert_eq!(gate.access(), Writable);
+    }
+
+    #[test]
+    fn malformed_unrecognized_failed_and_wrong_id_never_clear_adopted_gate() {
+        let t = ticket("a", "ses_local", 1);
+        let mut wrong = info();
+        wrong["data"]["id"] = json!("ses_other");
+        let mut partial = info();
+        partial["data"]["time"] = Value::Null;
+        for response in [
+            None,
+            Some(wrong),
+            Some(partial),
+            Some(info()["data"].clone()),
+            Some(json!({"data": [info()["data"].clone()]})),
+            Some(json!({"data": {"id": "ses_local"}})),
+            Some(marker(Value::Null)),
+            Some(marker(json!({"readOnly": false}))),
+            Some(marker(json!({"readOnly": "true"}))),
+        ] {
+            let mut gate = SessionAccess::begin(t.clone(), AdoptedQualified, Unread);
+            assert!(gate.complete_get(&t, response.as_ref()));
+            assert_eq!(gate.access(), Unverified);
+            assert!(!gate.access().allows_composer());
+        }
+    }
+
+    #[test]
+    fn manual_retry_after_failed_get_requires_fresh_ticket() {
+        let first = ticket("a", "ses_local", 1);
+        let retry = ticket("a", "ses_local", 2);
+        let mut gate = SessionAccess::begin(first.clone(), AdoptedQualified, Unread);
+        assert!(gate.complete_get(&first, None));
+        assert_eq!(gate.access(), Unverified);
+        gate = SessionAccess::begin(retry.clone(), AdoptedQualified, Unread);
+        assert_eq!(gate.access(), Checking);
+        assert!(!gate.complete_get(&first, Some(&info())));
+        assert!(gate.complete_get(&retry, Some(&info())));
+        assert_eq!(gate.access(), Writable);
+    }
+}
