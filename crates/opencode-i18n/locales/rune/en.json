@@ -258,6 +258,7 @@
   "rune.jobs.readOnly": "This window is read-only. Relaunch without --read-only to act.",
   "rune.sessionAccess.checking": "Checking whether this session can be edited…",
   "rune.sessionAccess.readOnly": "Read-only external session. The composer is unavailable.",
+  "rune.sessionAccess.externalHistory": "Read-only external session. Earlier messages stay in the external harness and aren’t imported here.",
   "rune.sessionAccess.unverified": "Rune could not verify that this session can be edited. The composer is unavailable.",
   "rune.menu.edit.find": "Find…",
   "rune.menu.edit.findNext": "Find Next",

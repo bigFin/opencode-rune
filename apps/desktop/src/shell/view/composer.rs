@@ -94,6 +94,9 @@ pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
 fn protected_composer(s: &App, p: &Pal, access: ComposerAccess) -> El {
     let label = match access {
         ComposerAccess::Checking => t!("rune.sessionAccess.checking"),
+        ComposerAccess::ReadOnly if crate::session::meta::access::explains_external_history(s) => {
+            t!("rune.sessionAccess.externalHistory")
+        }
         ComposerAccess::ReadOnly => t!("rune.sessionAccess.readOnly"),
         _ => t!("rune.sessionAccess.unverified"),
     };

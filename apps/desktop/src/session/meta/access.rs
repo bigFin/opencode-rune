@@ -28,6 +28,9 @@ pub(crate) struct Access {
     projection: Option<(u64, Capabilities)>,
     outbox: HashMap<(ServerKey, String), (u64, Ticket, ComposerAccess)>,
     connection_epochs: HashMap<ServerKey, u64>,
+    // Display-only proof for the last bundled picker handoff. Never saved with
+    // tabs, and never used to grant composer or first-send access.
+    history_unavailable: Option<(ServerKey, String, u64)>,
 }
 
 struct View {
@@ -145,7 +148,9 @@ pub(crate) fn connection_epoch(s: &App, server: &ServerKey) -> u64 {
 /// The private restore handoff already checked an exact positive GET in this turn. Enroll it
 /// before changing the route, so neither the renderer nor an off-route writer can see an
 /// unrestricted target. No draft or delayed navigation can be returned as success.
-pub(crate) fn open_confirmed_external(s: &mut App, server: &ServerKey, id: &str, tx: &mut Tx) -> bool {
+pub(crate) fn open_confirmed_external(
+    s: &mut App, server: &ServerKey, id: &str, bundled: bool, tx: &mut Tx,
+) -> bool {
     if !s.live() || id.is_empty() || runtime::active(s) != server || &runtime::current() != server {
         return false;
     }
@@ -155,8 +160,31 @@ pub(crate) fn open_confirmed_external(s: &mut App, server: &ServerKey, id: &str,
     s.open_page(id, tx);
     s.land_place(id, tx);
     s.fetch_info(id);
-    matches!(&*s.route, Route::Session { server: routed, id: local } if routed == server && local == id)
-        && status(s) == ComposerAccess::ReadOnly
+    let confirmed = matches!(&*s.route, Route::Session { server: routed, id: local } if routed == server && local == id)
+        && status(s) == ComposerAccess::ReadOnly;
+    // The bundled picker only hands off a binding whose open response
+    // explicitly said history is unavailable. A read-only marker alone
+    // neither carries that field nor proves how this view was opened.
+    if confirmed && let Some(target) = target(s) {
+        s.kernel.slots.get_mut(&ACCESS).history_unavailable =
+            bundled.then_some((target.server, target.id, target.connection));
+    }
+    confirmed
+}
+
+/// Use the history explanation only on the confirmed wrapper's own empty
+/// view, not while another transcript is held or when messages are present.
+pub(crate) fn explains_external_history(s: &App) -> bool {
+    let Some((server, id, connection)) = &s.kernel.slots.get(&ACCESS).history_unavailable else {
+        return false;
+    };
+    let Source::Live { server: live, .. } = &*s.source else {
+        return false;
+    };
+    runtime::active(s) == server
+        && live.connection_id() == *connection
+        && matches!(&*s.route, Route::Session { server: routed, id: shown } if routed == server && shown == id)
+        && s.painted_session().is_some_and(|(_, count)| count == 0)
 }
 
 pub(crate) fn observe(s: &App, info: &opencode_kit::model::SessionInfo) {
@@ -333,6 +361,9 @@ pub(crate) fn connection_changed(s: &mut App) {
     let connection = connection.connection_id();
     let slot = s.kernel.slots.get_mut(&ACCESS);
     *slot.connection_epochs.entry(server.clone()).or_default() += 1;
+    if slot.history_unavailable.as_ref().is_some_and(|(owner, _, _)| owner == &server) {
+        slot.history_unavailable = None;
+    }
     slot.outbox.retain(|(key, _), _| key != &server);
     if slot.projection.is_some_and(|(id, _)| id == connection) {
         slot.projection = None;

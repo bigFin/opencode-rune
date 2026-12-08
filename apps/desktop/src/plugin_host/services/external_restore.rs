@@ -292,11 +292,12 @@ fn commit(
     nonce: &str,
     id: &str,
     verified: bool,
+    bundled: bool,
 ) -> bool {
     if !verified || !scope.is_current(app) || !picker_is_current(app, nonce) {
         return false;
     }
-    if !access::open_confirmed_external(app, &scope.key, id, tx) {
+    if !access::open_confirmed_external(app, &scope.key, id, bundled, tx) {
         return false;
     }
     // Only close this instance, not a replacement dialog. Doing it here also prevents the
@@ -424,7 +425,7 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
                     )
                 });
                 deliver(Box::new(move |app, tx| {
-                    let committed = commit(app, tx, &scope, &nonce, &id, verified);
+                    let committed = commit(app, tx, &scope, &nonce, &id, verified, bundled);
                     if committed {
                         forget_first_send(app);
                         if let Some(external) = external {
