@@ -249,6 +249,7 @@ pub enum Dep {
     Server,
     /// The listed servers and their health.
     Servers,
+    ExternalRestore,
     Contract(String),
     /// A developer setting (`Diagnostics:Get`).
     Dev(String),

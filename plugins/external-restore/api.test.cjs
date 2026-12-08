@@ -112,6 +112,41 @@ test("a listing-capable catalog still supports manual exact open without calling
     assert.deepEqual(calls.map(([method]) => method), ["GET", "POST"]);
 });
 
+test("list uses the exact scoped Codex DTO and never lists Antigravity", async () => {
+    const codex = { ...adapter, id: "codex-acp", listing: true };
+    const agy = { ...adapter, id: "antigravity", listing: true };
+    const cursor = " old +/? é ";
+    const data = { adapterID: codex.id, sessions: [{ externalSessionID: selection.externalId, title: "Same" },
+        { externalSessionID: "other" }], nextCursor: " next " };
+    const { transport, calls } = recorder(ok(goodCatalog([codex, agy])), ok({ location, data }));
+    assert.deepEqual((await transport.discover(scope, true)).adapters.map((item) => item.canList), [true, false]);
+    assert.deepEqual(await transport.list({ ...scope, adapterId: agy.id }), { status: "unsupported" });
+    const result = await transport.list({ ...scope, adapterId: codex.id, cursor });
+    assert.deepEqual(result.sessions.map((row) => row.externalId), [selection.externalId, "other"]);
+    assert.equal(result.nextCursor, " next ");
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1].slice(0, 3), ["POST", `${base}/list${expectedQuery}`, { adapterID: codex.id, cursor }]);
+    assert.equal(calls[1][3].server, scope.server);
+});
+
+test("list rejects cross-project, over-limit, repeated cursor and non-projected rows", async () => {
+    const sel = { ...scope, adapterId: "codex-acp", cursor: "previous" };
+    const row = { externalSessionID: "exact" };
+    const data = { adapterID: sel.adapterId, sessions: [row] };
+    const samples = [
+        { location: { ...location, projectID: "other" }, data },
+        ...[
+            { nextCursor: sel.cursor }, { nextCursor: null }, { adapterID: "other" },
+            { sessions: [row, row] }, { sessions: [{ ...row, cwd: "/hidden" }] },
+            { sessions: [{ ...row, title: "é".repeat(257) }] },
+            { sessions: [{ externalSessionID: "é".repeat(2049) }] },
+            { sessions: Array.from({ length: 51 }, (_, i) => ({ externalSessionID: String(i) })) },
+        ].map((patch) => ({ location, data: { ...data, ...patch } })),
+    ];
+    const { transport } = recorder(...samples.map(ok));
+    for (const _ of samples) assert.deepEqual(await transport.list(sel), { status: "invalid-response" });
+});
+
 test("open rejects every partial or mismatched 200, including at the same path with a different project", async () => {
     const malformed = [
         undefined,

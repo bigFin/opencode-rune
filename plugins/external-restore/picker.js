@@ -113,10 +113,13 @@ function restoreError(result, id) {
 
 const closed = { phase: "closed" };
 
-function listing(state, selected) {
+const MAX_LIST_PAGES = 10;
+
+function listing(state, selected, cursor) {
     const { scope, adapters, adapter } = state;
-    return [{ phase: "listing", scope, adapters, adapter, selected }, {
-        type: "list", request: { ...scope, adapterId: adapter.id },
+    const previous = cursor === undefined ? null : state;
+    return [{ phase: "listing", scope, adapters, adapter, selected, previous, cursor }, {
+        type: "list", request: { ...scope, adapterId: adapter.id, ...(previous ? { cursor } : {}) },
     }];
 }
 
@@ -158,14 +161,31 @@ function step(state, event) {
         }
         case "listed": {
             if (state.phase !== "listing") return [state];
-            const rows = sessions(event.result, { ...scope, adapterId: adapter.id });
-            if (rows == null) return [{
+            const request = { ...scope, adapterId: adapter.id };
+            const page = sessions(event.result, request);
+            if (page == null && state.previous) return [{
+                ...state.previous, nextCursor: undefined,
+                error: "Could not load another page. Refresh or enter an exact session ID.",
+            }];
+            if (page == null) return [{
                 phase: "exact", scope, adapters, adapter,
                 error: "Could not list sessions in this project. Enter an exact ID or try listing again.",
             }];
+            const previous = state.previous;
+            const seen = new Set(previous?.rows.map((row) => row.externalId) ?? []);
+            const merged = previous ? [...previous.rows, ...page.filter((row) => !seen.has(row.externalId))] : page;
+            const rows = previous ? sessions({ ...event.result, sessions: merged }, request) : merged;
+            const cursors = previous ? [...previous.cursors, state.cursor] : [];
+            const next = event.result.nextCursor;
+            const stop = present(next) && (cursors.includes(next) || cursors.length + 1 >= MAX_LIST_PAGES);
             const selected = rows.some((row) => row.externalId === state.selected) ? state.selected : null;
-            return [{ phase: "browse", scope, adapters, adapter, rows, selected }];
+            return [{ phase: "browse", scope, adapters, adapter, rows, selected, cursors,
+                nextCursor: stop ? undefined : next,
+                error: stop ? "Listing stopped here. Enter an exact ID to open a session not shown." : null }];
         }
+        case "next-page":
+            return state.phase === "browse" && present(state.nextCursor)
+                ? listing(state, state.selected, state.nextCursor) : [state];
         case "list": {
             if (state.phase !== "browse" && state.phase !== "exact") return [state];
             return adapter.canList ? listing(state, state.selected ?? null) : [state];

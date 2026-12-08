@@ -1,0 +1,7 @@
+#:schema ../plugin.schema.json
+id = "external-restore"
+name = "External session restore"
+version = "0.1.0"
+contract = "1.0"
+description = "Opt-in, read-only opening of existing external sessions on the selected server"
+entry = "init.js"

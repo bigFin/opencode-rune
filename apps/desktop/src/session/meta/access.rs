@@ -25,7 +25,7 @@ struct Target {
 pub(crate) struct Access {
     sequence: u64,
     view: Option<View>,
-    projection: Option<(u64, SessionProjection)>,
+    projection: Option<(u64, Capabilities)>,
     outbox: HashMap<(ServerKey, String), (u64, Ticket, ComposerAccess)>,
     connection_epochs: HashMap<ServerKey, u64>,
 }
@@ -43,6 +43,19 @@ enum Phase {
 
 pub(crate) static ACCESS: Slot<Access> = Slot::new();
 pub(crate) const READ_ONLY_STATUS_FOCUS: &str = "read-only-session-status";
+
+#[derive(Clone, Copy, Default)]
+struct Capabilities {
+    projection: SessionProjection,
+    external_restore: bool,
+}
+
+/// The command consumes the same OpenAPI read as the composer guard. This does not
+/// start discovery or infer support from a server version, tab, or adapter name.
+pub(crate) fn external_restore_supported(s: &App, connection: u64) -> bool {
+    s.kernel.slots.get(&ACCESS).projection
+        .is_some_and(|(id, capabilities)| id == connection && capabilities.external_restore)
+}
 
 fn target(s: &App) -> Option<Target> {
     let Route::Session { id, server } = &*s.route else {
@@ -246,7 +259,7 @@ pub(crate) fn outbox_ready(s: &mut App, id: &str) -> bool {
         .filter(|(id, _)| *id == connection)
         .map(|(_, projection)| projection);
     s.job(move |server| {
-        let (result, projection) = read(server, &ticket, reuse);
+        let (result, capabilities) = read(server, &ticket, reuse);
         Box::new(move |s, _| {
             if runtime::active(s) != &key.0
                 || !matches!(&*s.source, Source::Live { server, .. } if server.connection_id() == connection)
@@ -255,11 +268,11 @@ pub(crate) fn outbox_ready(s: &mut App, id: &str) -> bool {
             {
                 return;
             }
-            let decision = apply(s, &ticket, result.as_ref(), projection);
+            let decision = apply(s, &ticket, result.as_ref(), capabilities.projection);
             let slot = s.kernel.slots.get_mut(&ACCESS);
             slot.outbox.insert(key, (connection, ticket, decision));
-            if projection != SessionProjection::Unknown {
-                slot.projection = Some((connection, projection));
+            if capabilities.projection != SessionProjection::Unknown {
+                slot.projection = Some((connection, capabilities));
             }
             if decision.allows_composer() {
                 s.pump_outbox();
@@ -272,17 +285,20 @@ pub(crate) fn outbox_ready(s: &mut App, id: &str) -> bool {
 fn read(
     server: &opencode_kit::client::Server,
     ticket: &Ticket,
-    reuse: Option<SessionProjection>,
-) -> (Option<serde_json::Value>, SessionProjection) {
+    reuse: Option<Capabilities>,
+) -> (Option<serde_json::Value>, Capabilities) {
     let result = server.read_session_access(&ticket.session_id).ok();
-    let projection = reuse.unwrap_or_else(|| {
+    let capabilities = reuse.unwrap_or_else(|| {
         server
             .get_timeout("/openapi.json", Duration::from_secs(5))
             .ok()
             .as_ref()
-            .map_or(SessionProjection::Unknown, SessionProjection::from_openapi)
+            .map_or_else(Capabilities::default, |doc| Capabilities {
+                projection: SessionProjection::from_openapi(doc),
+                external_restore: SessionProjection::supports_external_restore(doc),
+            })
     });
-    (result, projection)
+    (result, capabilities)
 }
 
 fn apply(
@@ -368,18 +384,18 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
     s.composer.focused = false;
     tx.instant();
     s.job(move |server| {
-        let (result, projection) = read(server, &ticket, reuse);
+        let (result, capabilities) = read(server, &ticket, reuse);
         Box::new(move |s, tx| {
             if self::target(s).as_ref() != Some(&target) {
                 return;
             }
-            let status = apply(s, &ticket, result.as_ref(), projection);
+            let status = apply(s, &ticket, result.as_ref(), capabilities.projection);
             let slot = s.kernel.slots.get_mut(&ACCESS);
             if !slot.complete(&target, &ticket, status) {
                 return;
             }
-            if projection != SessionProjection::Unknown {
-                slot.projection = Some((target.connection, projection));
+            if capabilities.projection != SessionProjection::Unknown {
+                slot.projection = Some((target.connection, capabilities));
             }
             slot.outbox.insert(
                 (target.server, target.id),

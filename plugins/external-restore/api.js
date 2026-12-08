@@ -2,6 +2,7 @@ const { present } = require("./picker");
 
 const CATALOG = "/api/experimental/external-session";
 const OPEN = `${CATALOG}/open`;
+const LIST = `${CATALOG}/list`;
 
 function exactly(value, keys) {
     return value != null && typeof value === "object" && !Array.isArray(value) &&
@@ -16,7 +17,26 @@ function absolute(directory) {
 }
 
 function validID(value, max) {
-    return present(value) && value.length <= max;
+    return present(value) && boundedText(value, max);
+}
+
+function boundedText(value, max) {
+    if (typeof value !== "string" || value.length > max) return false;
+    let bytes = 0;
+    for (let i = 0; i < value.length; i += 1) {
+        const code = value.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+            const next = value.charCodeAt(++i);
+            if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+            bytes += 4;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+            return false;
+        } else {
+            bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
+        }
+        if (bytes > max) return false;
+    }
+    return true;
 }
 
 function localID(value) {
@@ -103,7 +123,7 @@ function createExternalRestoreTransport(server) {
     }
 
     return {
-        async discover(scope) {
+        async discover(scope, listingContract = false) {
             const result = await request("GET", CATALOG, scope, null, 15);
             if (result.status !== "ok") return result;
             const { data } = result;
@@ -115,12 +135,37 @@ function createExternalRestoreTransport(server) {
                     !validID(item.id, 256) || !present(item.name) || item.exactID !== true ||
                     typeof item.listing !== "boolean" || seen.has(item.id)) return { status: "invalid-response" };
                 seen.add(item.id);
-                adapters.push({ id: item.id, label: item.name, canList: false });
+                adapters.push({ id: item.id, label: item.name, canList: listingContract && item.listing && item.id === "codex-acp" });
             }
             return { status: "ok", ...result.scope, adapters };
         },
-        // This handoff slice keeps manual exact-ID entry even when the server offers listing.
-        list: () => ({ status: "unsupported" }),
+        async list(scope) {
+            if (!present(scope?.projectId) || scope.adapterId !== "codex-acp" ||
+                (scope.cursor !== undefined && !validID(scope.cursor, 4096))) return { status: "unsupported" };
+            const body = { adapterID: scope.adapterId };
+            if (scope.cursor !== undefined) body.cursor = scope.cursor;
+            const result = await request("POST", LIST, scope, body, 15);
+            if (result.status !== "ok") return result;
+            const { data } = result;
+            const hasCursor = data != null && Object.prototype.hasOwnProperty.call(data, "nextCursor");
+            if (!exactly(data, hasCursor ? ["adapterID", "sessions", "nextCursor"] : ["adapterID", "sessions"]) ||
+                data.adapterID !== scope.adapterId || !Array.isArray(data.sessions) || data.sessions.length > 50 ||
+                !boundedText(JSON.stringify(data), 256 * 1024) ||
+                (hasCursor && (!validID(data.nextCursor, 4096) || data.nextCursor === scope.cursor))) {
+                return { status: "invalid-response" };
+            }
+            const seen = new Set();
+            const sessions = [];
+            for (const row of data.sessions) {
+                const hasTitle = row != null && Object.prototype.hasOwnProperty.call(row, "title");
+                if (!exactly(row, hasTitle ? ["externalSessionID", "title"] : ["externalSessionID"]) ||
+                    !validID(row.externalSessionID, 4096) || seen.has(row.externalSessionID) ||
+                    (hasTitle && !boundedText(row.title, 512))) return { status: "invalid-response" };
+                seen.add(row.externalSessionID);
+                sessions.push({ externalId: row.externalSessionID, directory: scope.directory, title: row.title });
+            }
+            return { status: "ok", ...result.scope, adapterId: scope.adapterId, sessions, nextCursor: data.nextCursor };
+        },
         async restore(scope) {
             if (!present(scope?.projectId) || !validID(scope.adapterId, 256) || !validID(scope.externalId, 4096)) {
                 return { status: "invalid-request" };

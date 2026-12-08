@@ -51,6 +51,25 @@ async function manual(overrides) {
     return run;
 }
 
+test("pagination preserves exact IDs, deduplicates across pages and stops on an older cursor", async () => {
+    const row = (externalId) => ({ externalId, title: "Same", directory: here.directory });
+    const run = fixture({ list: (req) => ({
+        ...list(req, req.cursor === undefined ? [row("  exact  ")] : [row("  exact  "), row(req.cursor)]),
+        nextCursor: req.cursor === " two " ? " one " : req.cursor === " one " ? " two " : " one ",
+    }) });
+    await run.start();
+    await run.act("adapter", "browse");
+    await run.act("next-page");
+    await run.act("next-page");
+    await run.act("next-page");
+    assert.deepEqual(run.calls.list.map((r) => r.cursor), [undefined, " one ", " two "]);
+    assert.deepEqual(run.picker.state().rows.map((r) => r.externalId), ["  exact  ", " one ", " two "]);
+    assert.equal(run.calls.restore.length, 0);
+    await run.act("select", "  exact  ");
+    await run.act("restore");
+    assert.equal(run.calls.restore[0].externalId, "  exact  ");
+});
+
 test("the same directory and server are stale after a native scope stamp changes", async () => {
     const initial = { ...here, projectId: "project-a", stamp: "before", nonce: "one" };
     let answer;

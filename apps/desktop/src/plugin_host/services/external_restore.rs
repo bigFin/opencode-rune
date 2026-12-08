@@ -104,7 +104,14 @@ fn local_id(id: &str) -> bool {
 }
 
 fn opted_in() -> bool {
-    crate::flag("--external-session-restore")
+    cfg!(not(target_arch = "wasm32")) && crate::flag("--external-session-restore")
+}
+
+pub(super) fn eligible(app: &App) -> bool {
+    opted_in()
+        && Scope::current(app).is_some_and(|(_, server)| {
+            access::external_restore_supported(app, server.connection_id())
+        })
 }
 
 fn commit(
@@ -134,6 +141,12 @@ fn commit(
 
 pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
     method(ctx, obj, "Enabled", |_, _| Ok(Val::bool(opted_in())));
+    method(ctx, obj, "Eligible", |_, _| {
+        cx::read(cx::Dep::ExternalRestore);
+        with_app("ExternalRestore.Eligible", |app| {
+            Ok(Val::bool(eligible(app)))
+        })
+    });
     method(ctx, obj, "Scope", |ctx, _| {
         with_app("ExternalRestore.Scope", |app| {
             let Some((scope, _)) = Scope::current(app).filter(|_| opted_in()) else {
@@ -159,15 +172,28 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
         .flatten();
         if let Some((scope, server, deliver)) = origin {
             tasks::run(move || {
-                let eligible = server
+                let capabilities = server
                     .get_timeout("/openapi.json", DEADLINE)
-                    .is_ok_and(|doc| SessionProjection::supports_external_restore(&doc));
+                    .ok()
+                    .filter(SessionProjection::supports_external_restore)
+                    .map(|doc| {
+                        if doc["paths"]["/api/experimental/external-session/list"]["post"]["operationId"]
+                            == "experimental.externalSession.list"
+                        {
+                            "list"
+                        } else {
+                            "exact"
+                        }
+                    });
                 deliver(Box::new(move |app, _| {
-                    done.complete(Data::Bool(eligible && scope.is_current(app)));
+                    done.complete(match capabilities.filter(|_| scope.is_current(app)) {
+                        Some(mode) => Data::String(mode.into()),
+                        None => Data::Nil,
+                    });
                 }));
             });
         } else {
-            done.complete(Data::Bool(false));
+            done.complete(Data::Nil);
         }
         Ok(())
     })?;

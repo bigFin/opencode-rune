@@ -17,8 +17,10 @@ impl SessionProjection {
     pub fn supports_external_restore(doc: &Value) -> bool {
         let paths = &doc["paths"];
         Self::from_openapi(doc) == Self::Marked
-            && paths["/api/experimental/external-session"]["get"].is_object()
-            && paths["/api/experimental/external-session/open"]["post"].is_object()
+            && paths["/api/experimental/external-session"]["get"]["operationId"]
+                == "experimental.externalSession.catalog"
+            && paths["/api/experimental/external-session/open"]["post"]["operationId"]
+                == "experimental.externalSession.open"
     }
 
     /// Match the TUI's compatibility rule, not an HTTP error, version or discovery flag.
@@ -449,6 +451,13 @@ mod tests {
             "experimental": { "required": ["readOnly"], "properties": { "readOnly": { "enum": [true] } } }
         } });
         assert_eq!(SessionProjection::from_openapi(&projection), Marked);
+        assert!(!SessionProjection::supports_external_restore(&projection));
+        projection["paths"]["/api/experimental/external-session"] =
+            json!({ "get": { "operationId": "experimental.externalSession.catalog" } });
+        assert!(!SessionProjection::supports_external_restore(&projection));
+        projection["paths"][route] =
+            json!({ "post": { "operationId": "experimental.externalSession.open" } });
+        assert!(SessionProjection::supports_external_restore(&projection));
         assert_eq!(SessionProjection::from_openapi(&Value::Null), Unknown);
         assert_eq!(Stock.policy(false), AdoptedQualified);
         assert_eq!(Marked.policy(true), AdoptedUnqualified);

@@ -84,6 +84,7 @@ function render(ui, state, search, exact, act, cancel) {
             })));
             if (state.selected != null) body.push(text(`Selected session ID: ${state.selected}`, { dir: "ltr" }));
             actions.push(button("list", "Refresh list", () => act({ type: "list" })));
+            if (present(state.nextCursor)) actions.push(button("next-page", "Load more", () => act({ type: "next-page" })));
             actions.push(button("exact", "Enter session ID", () => act({ type: "exact" })));
             actions.push(button("restore", "Open existing session", () => act({ type: "restore" }), true, state.selected == null));
             break;
@@ -117,8 +118,7 @@ function render(ui, state, search, exact, act, cancel) {
     ]);
 }
 
-// No manifest or defineWindow entry point: this module is not a discovered
-// plugin. Only a caller supplying a transport and guarded navigation can register it.
+// Only a caller supplying a transport and guarded navigation can register this picker.
 /** @param {WindowContext} ctx */
 function registerExternalRestore(ctx, hooks, ui = require("@opencode/ui")) {
     if (!hooks || !["discover", "list", "restore", "openBoundTab"].every((name) => typeof hooks[name] === "function")) {
@@ -177,8 +177,9 @@ function registerExternalRestore(ctx, hooks, ui = require("@opencode/ui")) {
         id: "open",
         title: TITLE,
         description: "Open an existing session in a configured external harness",
+        enabled: hooks.eligible,
         run: async () => {
-            if (Dialog.IsOpen(DIALOG)) return;
+            if ((hooks.eligible && !hooks.eligible()) || Dialog.IsOpen(DIALOG)) return;
             const scope = currentScope();
             picker.cancel();
             search.SetText("");
@@ -203,9 +204,13 @@ function registerNativeExternalRestore(ctx, ui) {
     const current = (scope) => native.Scope()?.stamp === scope.stamp;
     return registerExternalRestore(ctx, {
         readScope: () => native.Scope(),
-        discover: async (scope) => await native.EligibleAsync(scope.stamp) && current(scope)
-            ? transport.discover(scope) : { status: "unavailable" },
-        list: transport.list,
+        eligible: () => native.Eligible(),
+        discover: async (scope) => {
+            const mode = await native.EligibleAsync(scope.stamp);
+            return mode && current(scope)
+                ? transport.discover(scope, mode === "list") : { status: "unavailable" };
+        },
+        list: (scope) => current(scope) ? transport.list(scope) : { status: "unavailable" },
         restore: (scope) => current(scope) ? transport.restore(scope) : { status: "unavailable" },
         openBoundTab: (binding, isCurrent) => isCurrent()
             ? native.OpenAsync(binding.stamp, binding.nonce, binding.sessionId) : false,
