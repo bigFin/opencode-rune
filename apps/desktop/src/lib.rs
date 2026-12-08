@@ -2,6 +2,12 @@
 //! from a synthetic fixture. Live, it sends prompts, answers permission requests and questions,
 //! stops runs and starts sessions (`--read-only` turns all of that off).
 
+// The library test harness does not link `main.rs`, which normally supplies mimalloc.
+// The tested desktop code still calls its thread-heap collection functions.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[global_allocator]
+static TEST_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// mimalloc commits each medium and large page whole when a thread heap takes it; on demand it
 /// commits a page only as blocks are carved from it. Every thread that allocates holds such pages
 /// for its size classes, mostly untouched: on Home this is 60-75 MB of commit charge that is never
