@@ -1,9 +1,11 @@
-# Rune external first send (unregistered fixture prototype)
+# Rune external first send (guarded fixture only)
 
 This is a separate text-only dialog for a guarded, already-open external
-session. The picker, native route guard and ordinary composer are unchanged.
+session. The ordinary composer remains unavailable on the wrapper.
 Selecting or restoring a session never opens this dialog or sends a prompt.
-There is no manifest, built-in registration or production adapter approval.
+The bundled restore picker can expose it only in the rooted, opted-in
+loopback fixture, for the synthetic `fixture-first-send` adapter. There is
+no production adapter approval.
 
 ## Integration seam
 
@@ -20,7 +22,7 @@ selected server advertises the marker and the four first-send POST operations,
 the wrapper matches the saved external adoption, and the placement is the
 canonical local project, not a remote workspace. It returns the in-memory
 tuple `{server, directory, projectId, sessionId, adapterId, externalId, stamp,
-harnessLabel?}`. `server` is Rune's explicit live server key. Keep the opaque
+policyId, policyRevision, policyDisclosure}`. `server` is Rune's explicit live server key. Keep the opaque
 IDs exact. `stamp` must change when the route or connection changes, including
 when a connection is replaced under the same key or when switching away and
 back. Notify `bindingChanged` when that proof changes. This prototype checks
@@ -28,11 +30,10 @@ the full tuple and stamp again before acting and after asynchronous replies.
 Do not implement the hook with only a cached picker result or only a marker:
 the marker does not contain the adapter or opaque external ID.
 
-The base native `ExternalRestore` service qualifies and opens a wrapper; it
-does not expose this full current-binding proof and does not wire the action.
-The delivery owner must supply that proof and wire the opt-in action before
-testing this in a native fixture. The existing read-only dock must remain in
-force for all other inputs and for direct opens.
+The native `ExternalRestore` service supplies this current-binding proof
+only after verifying the exact marked handoff and validating the positive
+capability policy. The existing read-only dock stays in force for all other
+inputs and for direct opens.
 
 ## Review and recovery
 
@@ -43,14 +44,20 @@ force for all other inputs and for direct opens.
   external harness. No ordinary prompt, tool approval, Stop, or transcript
   action is exposed.
 - The native multiline field has no submit handler. The distinct review
-  dialog shows the exact destination and draft with quoted lines, and
+  dialog shows the exact destination, plain-text reviewed policy disclosure,
+  and draft with quoted lines. The native grant, dialog capability, and review
+  must agree on policy ID, revision, and disclosure. The dialog
   requests initial focus on **Cancel** using the native `autofocus` prop.
   Cancel or Escape discards that review and keeps the draft. Closing the
-  editor or leaving the guarded route clears its draft. Confirmation
+  editor or leaving the guarded route clears its draft. **Send once** echoes
+  only the reviewed policy ID and revision with the token and exact draft. It
   consumes the active review locally before dispatch; it cannot reuse
   expired reviews, stale actions, or tokens this window has already shown.
 - A typed busy refusal is pre-dispatch. Read status after the writer releases,
-  then deliberately prepare a fresh review. A lost or untrusted confirm reply
+  then deliberately prepare a fresh review. If a policy changed or could not
+  be verified, the old proof cannot be reused, even after a status read.
+  Correct the policy and restore the exact session before taking a fresh
+  review. A lost or untrusted confirm reply
   triggers only a separate status read on the still-current binding. If the
   route has changed, no follow-up request is sent by that journey. Negative
   or unavailable status never releases a local uncertain attempt. The
@@ -74,9 +81,8 @@ is `ui.field` in `apps/desktop/src/plugin_host/ui/{nodes,code_field}.rs` and
 `ui.button` in `crates/opencode-plugin-runtime/src/ui_nodes.rs`. The stock
 `Dialog.ConfirmAsync` is not used: its native renderer focuses Confirm.
 
-No Rune window was run for this slice. The recording checks do not prove
-native focus, multiline keyboard input, scrolling long reviews, or
-host/HTTP/server composition. In the approved isolated fixture, verify that
+The recording checks do not prove native focus, multiline keyboard input,
+scrolling long reviews, or host/HTTP composition. In an isolated fixture, verify that
 Enter inserts a newline in the editor, the review starts on Cancel and Enter
 there only cancels, Escape retains the draft, and deliberate Send produces
 one exact fixture attempt. Also check that a server switch invalidates the

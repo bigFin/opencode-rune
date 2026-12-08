@@ -1,4 +1,4 @@
-const { captureBinding, sameBinding, validDraft } = require("./first-send-api");
+const { captureBinding, sameBinding, bindingPolicy, samePolicy, validDraft } = require("./first-send-api");
 
 const CLOSED = Object.freeze({ phase: "closed" });
 const UNKNOWN = Object.freeze({ status: "unknown" });
@@ -6,6 +6,8 @@ const STALE = "The guarded session or connection changed. Reopen first send in t
 const BUSY = "This session is still open in its original harness. No prompt was sent. Close it there, read status, then review the draft again.";
 const UNAVAILABLE = "First send is unavailable for this binding.";
 const NO_STATUS = "Could not read first-send status. This read did not send a prompt.";
+const POLICY_CHANGED = "The harness policy changed. No prompt was sent. Restore this session again to review the current policy.";
+const POLICY_UNVERIFIED = "The harness could not verify the reviewed policy. No prompt was sent. Correct the policy on the server before restoring and reviewing again.";
 
 function terminal(value) {
     return value != null && ["acknowledged", "unknown", "prior-attempt"].includes(value.status);
@@ -50,15 +52,18 @@ function step(state, event) {
         case "capability":
             if (phase !== "checking") break;
             if (!event.result) return [locked(state, event.attempt, UNAVAILABLE)];
+            if (event.result.canSend && !samePolicy(event.result.policy, bindingPolicy(binding))) {
+                return [locked(state, event.attempt, POLICY_CHANGED)];
+            }
             return reading({ binding, grant: event.result.canSend });
         case "status":
             if (phase !== "reading") break;
             if (event.attempt) return [locked(state, event.attempt, event.result ? undefined : NO_STATUS)];
             if (!event.result) return [locked(state, null, NO_STATUS)];
             if (state.grant === true && retryable(event.result)) return [editing(state, state.message)];
-            return [locked(state, event.result, state.grant !== true ? UNAVAILABLE : undefined)];
+            return [locked(state, event.result, state.grant !== true ? state.message || UNAVAILABLE : undefined)];
         case "read":
-            if (phase === "locked") return reading(state);
+            if (phase === "locked") return reading(state, state.grant !== true ? state.message : undefined);
             break;
         case "review":
             if (phase !== "edit") break;
@@ -67,6 +72,9 @@ function step(state, event) {
             return [{ phase: "preparing", binding, text: event.text }, { type: "review", text: event.text }];
         case "reviewed":
             if (phase !== "preparing") break;
+            if (event.result?.review && !samePolicy(event.result.review.policy, bindingPolicy(binding))) {
+                return [locked({ binding }, null, POLICY_CHANGED)];
+            }
             if (event.result?.reason === "slot-unavailable") {
                 return [locked({ binding, grant: true }, null, "The first-send slot changed. Read status before reviewing again.")];
             }
@@ -85,6 +93,9 @@ function step(state, event) {
         case "confirmed":
             if (phase !== "sending") break;
             if (event.result?.status === "rejected") {
+                if (event.result.reason === "policy-changed" || event.result.reason === "policy-unverified") {
+                    return [locked({ binding }, null, event.result.reason === "policy-changed" ? POLICY_CHANGED : POLICY_UNVERIFIED)];
+                }
                 return [locked(state, null, event.result.reason === "busy" ? BUSY :
                     "The server rejected this confirmation before sending. Read status, then take a fresh review if available.")];
             }
@@ -143,6 +154,7 @@ function createFirstSendController(hooks) {
         view = next === CLOSED ? CLOSED : Object.freeze({
             phase, binding, message, receipt: result && Object.freeze({ ...result }),
             preview: phase === "review" ? next.text : undefined,
+            reviewPolicy: phase === "review" ? next.review.policy : undefined,
         });
         hooks.changed(view);
         if (effect) return run(next, effect);

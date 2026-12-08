@@ -82,12 +82,14 @@ function render(ui, view, editor, act, close) {
             }));
             break;
         case "review":
+            body.push(text(`Harness policy: ${view.reviewPolicy.id}`, { dir: "ltr" }));
+            body.push(text(view.reviewPolicy.disclosure, { key: "first-send-policy-disclosure" }));
             // Like the TUI first-send review, quote each line so whitespace,
             // trailing newlines and direction-changing controls are visible.
             body.push(text("Exact draft (quoted lines; scroll to read the full message)"));
             body.push(text(view.preview.split("\n").map(quote).join("\n"), { dir: "ltr", mono: true }));
             actions.push(ui.button({
-                key: "first-send-confirm", text: `Send to ${binding.harnessLabel || "external harness"}`,
+                key: "first-send-confirm", text: "Send once",
                 variant: "contrast", onPress: () => act("confirm"),
             }));
             break;

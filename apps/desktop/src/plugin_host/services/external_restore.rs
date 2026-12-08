@@ -45,7 +45,50 @@ struct FirstSendBinding {
     external: String,
     vm: u64,
     nonce: String,
-    approved: bool,
+    policy: Option<FirstSendPolicy>,
+}
+
+#[derive(Clone)]
+struct FirstSendPolicy {
+    id: String,
+    revision: String,
+    disclosure: String,
+}
+
+impl FirstSendPolicy {
+    fn from_capability(value: &serde_json::Value) -> Option<Self> {
+        let value = value.as_object()?;
+        if value.len() != 2 || value.get("canSend")?.as_bool() != Some(true) {
+            return None;
+        }
+        let policy = value.get("policy")?.as_object()?;
+        if policy.len() != 3 {
+            return None;
+        }
+        let id = policy.get("id")?.as_str()?;
+        let revision = policy.get("revision")?.as_str()?;
+        let disclosure = policy.get("disclosure")?.as_str()?;
+        if id.len() > 64
+            || !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            || revision.len() != 64
+            || !revision.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || disclosure.trim().is_empty()
+            || disclosure.encode_utf16().count() > 512
+            // Rust strings already exclude surrogates. Reject Cc and Cf to
+            // match the wire contract without introducing another dependency.
+            || disclosure.chars().any(|c| c.is_control() || matches!(c,
+                '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' |
+                '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}' |
+                '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' |
+                '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' |
+                '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' |
+                '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'))
+        {
+            return None;
+        }
+        Some(Self { id: id.into(), revision: revision.into(), disclosure: disclosure.into() })
+    }
 }
 
 /// The proof belongs to one actual navigation, not to a `Tracked` write. A
@@ -124,7 +167,7 @@ fn qualify_first_send(
         external,
         vm,
         nonce,
-        approved: false,
+        policy: None,
     };
     if !binding.is_current(app) {
         return;
@@ -145,15 +188,15 @@ fn qualify_first_send(
         let body = serde_json::json!({
             "sessionID": binding.local, "adapterID": FIRST_SEND_ADAPTER, "externalSessionID": binding.external
         });
-        let approved = server
+        let policy = server
             .plugin_request("POST", &path, Some(body), None, &[], Some(DEADLINE))
-            .is_ok_and(|(status, json, _)| {
-                status == 200 && json == Some(serde_json::json!({"canSend": true}))
+            .ok()
+            .and_then(|(status, json, _)| match (status, json) {
+                (200, Some(value)) => FirstSendPolicy::from_capability(&value),
+                _ => None,
             });
         deliver(Box::new(move |app, tx| {
-            if !approved {
-                return;
-            }
+            let Some(policy) = policy else { return };
             if binding.is_current(app)
                 && app
                     .kernel
@@ -163,7 +206,7 @@ fn qualify_first_send(
                     .is_some_and(|slot| slot.nonce == binding.nonce)
             {
                 if let Some(slot) = app.kernel.slots.get_mut(&FIRST_SEND) {
-                    slot.approved = true;
+                    slot.policy = Some(policy);
                 }
                 tx.instant();
                 eprintln!("first-send fixture: exact binding ready");
@@ -180,7 +223,7 @@ fn first_send_binding(app: &App) -> Option<&FirstSendBinding> {
         .slots
         .get(&FIRST_SEND)
         .as_ref()
-        .filter(|binding| binding.approved && binding.is_current(app))
+        .filter(|binding| binding.policy.is_some() && binding.is_current(app))
 }
 
 pub(crate) fn offers_first_send(app: &App) -> bool {
@@ -325,7 +368,8 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
             else {
                 return Ok(Val::NULL);
             };
-            Ok(record(ctx, 7, |r| {
+            let Some(policy) = &binding.policy else { return Ok(Val::NULL) };
+            Ok(record(ctx, 10, |r| {
                 r.str("server", &super::session::server_id(&binding.scope.key));
                 r.str("directory", &binding.scope.directory);
                 r.str("projectId", &binding.scope.project);
@@ -333,6 +377,9 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
                 r.str("adapterId", FIRST_SEND_ADAPTER);
                 r.str("externalId", &binding.external);
                 r.str("stamp", &binding.nonce);
+                r.str("policyId", &policy.id);
+                r.str("policyRevision", &policy.revision);
+                r.str("policyDisclosure", &policy.disclosure);
             }))
         })
     });

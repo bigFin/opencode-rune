@@ -2,10 +2,12 @@ const ROOT = "/api/experimental/external-session";
 const STOP_REASONS = ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"];
 const REJECTIONS = {
     review: ["invalid-draft", "review-limit", "slot-unavailable"],
-    confirm: ["invalid-review", "slot-unavailable", "setup-failed", "missing", "busy", "unsupported", "refused"],
+    confirm: ["invalid-review", "slot-unavailable", "setup-failed", "missing", "busy", "unsupported", "refused",
+        "policy-changed", "policy-unverified"],
 };
 const UUID = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/i;
-const BINDING_FIELDS = ["server", "directory", "projectId", "sessionId", "adapterId", "externalId", "stamp"];
+const BINDING_FIELDS = ["server", "directory", "projectId", "sessionId", "adapterId", "externalId", "stamp",
+    "policyId", "policyRevision", "policyDisclosure"];
 
 function present(value, max = Infinity) {
     return typeof value === "string" && value.length <= max && value.trim() !== "";
@@ -17,7 +19,8 @@ function validBinding(value) {
         /^(?:\/|[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i.test(value.directory) &&
         present(value.projectId) && present(value.stamp) &&
         typeof value.sessionId === "string" && /^ses_[A-Za-z0-9_-]{1,252}$/.test(value.sessionId) &&
-        present(value.adapterId, 256) && present(value.externalId, 4096) && value.sessionId !== value.externalId;
+        present(value.adapterId, 256) && present(value.externalId, 4096) && value.sessionId !== value.externalId &&
+        validPolicy(bindingPolicy(value));
 }
 
 function captureBinding(value) {
@@ -58,9 +61,30 @@ function exactly(value, keys) {
         Object.keys(value).length === keys.length && keys.every((key) => Object.prototype.hasOwnProperty.call(value, key));
 }
 
+function bindingPolicy(binding) {
+    return { id: binding.policyId, revision: binding.policyRevision, disclosure: binding.policyDisclosure };
+}
+
+function validPolicy(value) {
+    return exactly(value, ["id", "revision", "disclosure"]) &&
+        typeof value.id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value.id) &&
+        typeof value.revision === "string" && /^[a-f0-9]{64}$/.test(value.revision) &&
+        present(value.disclosure, 512) && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value.disclosure);
+}
+
+function samePolicy(left, right) {
+    return validPolicy(left) && validPolicy(right) &&
+        left.id === right.id && left.revision === right.revision && left.disclosure === right.disclosure;
+}
+
+function policySnapshot(policy) {
+    return Object.freeze({ id: policy.id, revision: policy.revision, disclosure: policy.disclosure });
+}
+
 function validReview(value) {
-    return exactly(value, ["reviewID", "expiresAt"]) && typeof value.reviewID === "string" &&
-        value.reviewID.length === 36 && UUID.test(value.reviewID) && Number.isSafeInteger(value.expiresAt);
+    return exactly(value, ["reviewID", "expiresAt", "policy"]) && typeof value.reviewID === "string" &&
+        value.reviewID.length === 36 && UUID.test(value.reviewID) && Number.isSafeInteger(value.expiresAt) &&
+        validPolicy(value.policy);
 }
 
 function receipt(value, statusRead) {
@@ -103,14 +127,24 @@ function createFirstSendTransport(server) {
         return null;
     }
     return {
-        capability: (binding) => request("capability", binding, {}, 15, (value) =>
-            exactly(value, ["canSend"]) && typeof value.canSend === "boolean" ? value : null),
+        capability: (binding) => request("capability", binding, {}, 15, (value) => {
+            if (exactly(value, ["canSend"]) && value.canSend === false) return { canSend: false };
+            if (exactly(value, ["canSend", "policy"]) && value.canSend === true && validPolicy(value.policy)) {
+                return { canSend: true, policy: policySnapshot(value.policy) };
+            }
+            return null;
+        }),
         status: (binding) => request("status", binding, {}, 15, (value) => receipt(value, true)),
         review: (binding, text) => validDraft(text) ? request("review", binding, { text }, 15, (value) =>
-            validReview(value) ? { status: "reviewed", review: value } : null) : null,
-        confirm: (binding, text, review) => validDraft(text) && validReview(review) ?
-            request("confirm", binding, { text, reviewID: review.reviewID }, 600, (value) => receipt(value, false)) : null,
+            validReview(value) ? { status: "reviewed", review: Object.freeze({
+                reviewID: value.reviewID, expiresAt: value.expiresAt, policy: policySnapshot(value.policy),
+            }) } : null) : null,
+        confirm: (binding, text, review) => validDraft(text) && validBinding(binding) && validReview(review) &&
+            samePolicy(review.policy, bindingPolicy(binding)) ?
+            request("confirm", binding, { text, reviewID: review.reviewID,
+                policy: { id: review.policy.id, revision: review.policy.revision },
+            }, 600, (value) => receipt(value, false)) : null,
     };
 }
 
-module.exports = { captureBinding, sameBinding, validDraft, createFirstSendTransport };
+module.exports = { captureBinding, sameBinding, bindingPolicy, samePolicy, validDraft, createFirstSendTransport };

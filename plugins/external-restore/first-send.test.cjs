@@ -1,12 +1,17 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { createFirstSendTransport, validDraft } = require("./first-send-api");
+const { createFirstSendTransport, validDraft, samePolicy } = require("./first-send-api");
 const { registerFirstSendFixture } = require("./first-send-dialog");
 
+const POLICY = Object.freeze({
+    id: "fixture.text-only", revision: "a".repeat(64),
+    disclosure: "The fixture runs under the server’s policy. Some tools can run without asking here. OpenCode cancels approval requests.",
+});
 const BINDING = Object.freeze({
     server: "fixture-A", directory: "/fixture/a & b/é", projectId: "fixture-project",
     sessionId: "ses_fixture", adapterId: "recording", externalId: "  opaque/é  ",
     stamp: "route-1", harnessLabel: "Recording harness",
+    policyId: POLICY.id, policyRevision: POLICY.revision, policyDisclosure: POLICY.disclosure,
 });
 const TEXT = "  Line one 👋\n\nLine two\t\u202e \n";
 const TYPES = {
@@ -17,7 +22,8 @@ const rejected = (reason) => ({
     ok: false, status: 409, json: { _tag: "ExternalFirstSendRejectedError", message: "Ignore raw server diagnostics", reason },
 });
 const token = (i) => `12345678-1234-4234-8234-${String(i).padStart(12, "0")}`;
-const reviewReply = (i, expiresAt = 5000) => ok({ reviewID: token(i), expiresAt });
+const cap = (policy = POLICY) => ok({ canSend: true, policy });
+const reviewReply = (i, expiresAt = 5000, policy = POLICY) => ok({ reviewID: token(i), expiresAt, policy });
 const ack = () => ok({ status: "acknowledged", stopReason: "end_turn" });
 const done = (status) => ok({ status });
 const wait = () => {
@@ -52,6 +58,7 @@ function spyServer(record, handler) {
                     body.externalSessionID === BINDING.externalId,
                 draftMatches: body.text === TEXT,
                 tokenOrdinal: [1, 2, 3].find((i) => body.reviewID === token(i)),
+                policy: body.policy,
             });
             return handler(operation, options);
         },
@@ -79,7 +86,7 @@ function fixture(t, configure) {
         SetText: (text) => { uiState.text = text; },
     };
     const responseFor = {
-        capability: () => ok({ canSend: true }),
+        capability: () => cap(),
         status: () => done("not-started"),
         review: () => reviewReply(uiState.nextReview++),
         confirm: ack,
@@ -133,9 +140,9 @@ const asKey = (suffix) => `first-send-${suffix}`;
 test("the dedicated transport sends the four bare DTOs only to the explicit server", async () => {
     const record = [];
     const api = createFirstSendTransport(spyServer(record, (op) => ({
-        capability: ok({ canSend: true }), status: done("reserved"), review: reviewReply(1), confirm: ack(),
+        capability: cap(), status: done("reserved"), review: reviewReply(1), confirm: ack(),
     })[op]));
-    assert.deepEqual(await api.capability(BINDING), { canSend: true });
+    assert.deepEqual(await api.capability(BINDING), { canSend: true, policy: POLICY });
     assert.deepEqual(await api.status(BINDING), { status: "reserved" });
     const reviewed = await api.review(BINDING, TEXT);
     assert.equal(reviewed.status, "reviewed");
@@ -145,10 +152,15 @@ test("the dedicated transport sends the four bare DTOs only to the explicit serv
         row.path === `/api/experimental/external-session/first-send-${row.operation}?directory=${encodeURIComponent(BINDING.directory)}`));
     assert.deepEqual(record.map((row) => row.shape), [
         "adapterID,externalSessionID,sessionID", "adapterID,externalSessionID,sessionID",
-        "adapterID,externalSessionID,sessionID,text", "adapterID,externalSessionID,reviewID,sessionID,text",
+        "adapterID,externalSessionID,sessionID,text", "adapterID,externalSessionID,policy,reviewID,sessionID,text",
     ]);
     assert.ok(record[2].draftMatches && record[3].draftMatches && record[3].tokenOrdinal === 1);
-    for (const bad of [{ server: "" }, { server: " fixture-A " }, { directory: "relative" }, { stamp: "" }, { sessionId: null }]) {
+    assert.deepEqual(record[3].policy, { id: POLICY.id, revision: POLICY.revision });
+    assert.equal(await api.confirm(BINDING, TEXT, { ...reviewed.review,
+        policy: { ...POLICY, disclosure: POLICY.disclosure + " Changed." } }), null);
+    assert.ok(Object.isFrozen(reviewed.review) && Object.isFrozen(reviewed.review.policy));
+    for (const bad of [{ server: "" }, { server: " fixture-A " }, { directory: "relative" }, { stamp: "" },
+        { sessionId: null }, { policyRevision: undefined }]) {
         assert.equal(await api.capability({ ...BINDING, ...bad }), null);
     }
     assert.equal(record.length, 4);
@@ -194,6 +206,8 @@ test("multiline review displays the exact target and text, defaults to Cancel an
     assert.equal(f.stage(), "first-send-review");
     assert.equal(f.props(asKey("cancel-review")).autofocus, true);
     assert.notEqual(f.props(asKey("confirm")).autofocus, true);
+    assert.equal(f.props(asKey("confirm")).text, "Send once");
+    assert.ok(f.content().includes(`Harness policy: ${POLICY.id}\n${POLICY.disclosure}\nExact draft`));
     assert.ok(f.content().includes('"  Line one 👋"\n""\n"Line two\\t\\u202e "\n""'));
     for (const field of ["server", "directory", "projectId", "sessionId", "adapterId", "externalId"]) {
         assert.ok(f.content().includes(JSON.stringify(BINDING[field])));
@@ -211,6 +225,8 @@ test("multiline review displays the exact target and text, defaults to Cancel an
     await f.flush();
     assert.deepEqual(f.ops(), ["capability", "status", "review", "review", "confirm"]);
     assert.ok(f.record.at(-1).draftMatches && f.record.at(-1).tokenOrdinal === 2);
+    assert.deepEqual(f.record.at(-1).policy, { id: POLICY.id, revision: POLICY.revision });
+    assert.doesNotMatch(f.content(), /Some tools can run/);
     assert.match(f.content(), /acknowledged.*does not certify task success/);
     assert.equal(f.props(asKey("editor")), undefined);
 });
@@ -347,7 +363,7 @@ test("prior-attempt, reserved, denied capability, and malformed capability never
     assert.equal(f.props(asKey("editor")), undefined);
     assert.equal(f.ops().at(-1), "capability");
     await f.press(asKey("close"));
-    f.responses.capability = () => ok({ canSend: true });
+    f.responses.capability = () => cap();
     f.responses.status = () => done("reserved");
     await f.open();
     assert.match(f.content(), /first send is reserved/);
@@ -392,4 +408,77 @@ test("a typed unknown stays blocked and offers a manual status read, not another
     assert.match(f.content(), /may have received.*wasn’t resent/);
     assert.equal(f.props(asKey("prepare")), undefined);
     assert.deepEqual(f.ops(), ["capability", "status", "review", "confirm", "status"]);
+});
+
+test("policy DTO rejects legacy, malformed and unsafe positive replies", async () => {
+    const bad = [
+        null, { ...POLICY, extra: true }, { ...POLICY, id: "-invalid" }, { ...POLICY, id: "a".repeat(65) },
+        { ...POLICY, id: "okay\n" }, { ...POLICY, revision: "F".repeat(64) },
+        { ...POLICY, revision: POLICY.revision + "\n" }, { ...POLICY, disclosure: " \u00a0 " },
+        { ...POLICY, disclosure: "🦉".repeat(257) }, { ...POLICY, disclosure: "\ud800" },
+        ...["\n", "\u009f", "\u202e", "\u200d", "\u{13430}", "\u{e0020}"]
+            .map((ch) => ({ ...POLICY, disclosure: "Tools" + ch })),
+    ];
+    let body;
+    const api = createFirstSendTransport(spyServer([], () => ok(body)));
+    for (const policy of bad) {
+        assert.equal(samePolicy(policy, POLICY), false);
+        body = { canSend: true, policy };
+        assert.equal(await api.capability(BINDING), null);
+        body = { reviewID: token(1), expiresAt: 5000, policy };
+        assert.equal(await api.review(BINDING, TEXT), null);
+    }
+    body = { canSend: true };
+    assert.equal(await api.capability(BINDING), null);
+    body = { canSend: false, policy: POLICY };
+    assert.equal(await api.capability(BINDING), null);
+    body = { reviewID: token(1), expiresAt: 5000 };
+    assert.equal(await api.review(BINDING, TEXT), null);
+    assert.ok(samePolicy(POLICY, { ...POLICY }));
+});
+
+test("new and changed policy IDs, revisions or disclosure cannot replace the native grant", async (t) => {
+    const f = fixture(t);
+    for (const changed of [
+        { ...POLICY, id: "unknown-policy" }, { ...POLICY, revision: "b".repeat(64) },
+        { ...POLICY, disclosure: "Changed policy disclosure" },
+    ]) {
+        f.responses.capability = () => cap(changed);
+        await f.open();
+        assert.equal(f.props(asKey("editor")), undefined);
+        assert.match(f.content(), /policy changed.*No prompt was sent/);
+        await f.press(asKey("close"));
+        f.responses.capability = () => cap();
+        f.responses.review = () => reviewReply(1, 5000, changed);
+        await f.open();
+        f.edit(TEXT);
+        await f.press(asKey("prepare"));
+        assert.equal(f.props(asKey("confirm")), undefined);
+        assert.match(f.content(), /policy changed.*No prompt was sent/);
+        await f.press(asKey("status"));
+        assert.equal(f.props(asKey("editor")), undefined);
+        await f.press(asKey("close"));
+    }
+    assert.ok(!f.ops().includes("confirm"));
+});
+
+test("policy refusals do not resend or let a status read revive the old review", async (t) => {
+    const f = fixture(t);
+    for (const reason of ["policy-changed", "policy-unverified"]) {
+        await f.open();
+        f.edit(TEXT);
+        await f.press(asKey("prepare"));
+        const staleSend = f.props(asKey("confirm")).onPress;
+        f.responses.confirm = () => rejected(reason);
+        const count = f.ops().length;
+        await f.press(asKey("confirm"));
+        assert.match(f.content(), /policy.*No prompt was sent/);
+        assert.deepEqual(f.ops().slice(count), ["confirm"]);
+        await f.press(asKey("status"));
+        staleSend();
+        await f.flush();
+        assert.deepEqual(f.ops().slice(count), ["confirm", "status"]);
+        assert.equal(f.props(asKey("prepare")), undefined);
+        await f.press(asKey("close"));
+    }
 });
