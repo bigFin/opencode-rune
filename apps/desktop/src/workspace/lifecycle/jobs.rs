@@ -123,7 +123,7 @@ impl App {
     }
 
     /// Hands what a worker thread finished back to the app's thread: the next poll applies it.
-    pub(crate) fn deliverer(&self) -> impl Fn(Apply) + Send + 'static {
+    pub(crate) fn deliverer(&self) -> impl Fn(Apply) + Send + 'static + use<> {
         let (out, wake) = (self.jobs.window_tx.clone(), (*self.waker).clone());
         move |apply| {
             out.send(apply).ok();

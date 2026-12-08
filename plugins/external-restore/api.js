@@ -19,6 +19,11 @@ function validID(value, max) {
     return present(value) && value.length <= max;
 }
 
+function localID(value) {
+    return typeof value === "string" && value.length > 4 && value.length <= 256 &&
+        value.startsWith("ses_") && !/[^A-Za-z0-9_-]/.test(value);
+}
+
 function responseScope(json, request) {
     if (!exactly(json, ["location", "data"])) return null;
     const { location } = json;
@@ -114,7 +119,7 @@ function createExternalRestoreTransport(server) {
             }
             return { status: "ok", ...result.scope, adapters };
         },
-        // The current contract has no session-list endpoint.
+        // This handoff slice keeps manual exact-ID entry even when the server offers listing.
         list: () => ({ status: "unsupported" }),
         async restore(scope) {
             if (!present(scope?.projectId) || !validID(scope.adapterId, 256) || !validID(scope.externalId, 4096)) {
@@ -127,7 +132,7 @@ function createExternalRestoreTransport(server) {
             if (result.status !== "ok") return result;
             const { data } = result;
             if (!exactly(data, ["sessionID", "adapterID", "externalSessionID", "readOnly", "history"]) ||
-                !present(data.sessionID) || data.sessionID === scope.externalId ||
+                !localID(data.sessionID) || data.sessionID === scope.externalId ||
                 data.adapterID !== scope.adapterId || data.externalSessionID !== scope.externalId ||
                 data.readOnly !== true || data.history !== "unavailable") return { status: "invalid-response" };
             // This is opener-only confirmation, not proof that Rune's session view is safe.
