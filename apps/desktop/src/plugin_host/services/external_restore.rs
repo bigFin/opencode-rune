@@ -124,9 +124,9 @@ fn commit(
     // Only close this instance, not a replacement dialog. Doing it here also prevents the
     // successful route change from racing JS's context-changed listener.
     if picker_is_current(app, nonce) {
-        // This is a new destination, not a cancellation. In particular, don't return focus
-        // to New session: the next Enter would activate it instead of staying on the wrapper.
-        tx.blur();
+        // Move focus to the new destination rather than the modal's original control
+        // (which can be New session). The status has no Enter action.
+        tx.focus(access::READ_ONLY_STATUS_FOCUS, tx.focus_visible());
         requests::dismiss_dialog(app, tx);
     }
     true

@@ -102,8 +102,14 @@ fn protected_composer(p: &Pal, access: ComposerAccess) -> El {
             .on_press_tx(crate::session::meta::access::retry)
             .build(opencode_ui::palette::kit(p))
     });
+    let status = text(label).color(p.muted).wrap();
+    let status = if access == ComposerAccess::ReadOnly {
+        status.key(crate::session::meta::access::READ_ONLY_STATUS_FOCUS).focusable(true).tab_index(-1)
+    } else {
+        status
+    };
     row().key("protected-composer").w_full().center().gap(12.0).padding(16.0)
-        .child(text(label).color(p.muted).wrap())
+        .child(status)
         .children(retry)
 }
 

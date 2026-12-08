@@ -42,6 +42,7 @@ enum Phase {
 }
 
 pub(crate) static ACCESS: Slot<Access> = Slot::new();
+pub(crate) const READ_ONLY_STATUS_FOCUS: &str = "read-only-session-status";
 
 fn target(s: &App) -> Option<Target> {
     let Route::Session { id, server } = &*s.route else {
