@@ -99,6 +99,14 @@ pub trait SendFailedHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback
     fn live_writer(&self) -> Option<Sender<Write>> {
         None
     }
+    /// Guard the outbox's direct writer, which doesn't go through the window's normal offer.
+    fn allows_outbox_mutation(&self, _session: &str, _starts_session: bool) -> bool {
+        true
+    }
+    /// May start an authoritative read; a pending decision keeps the durable row waiting.
+    fn outbox_target_ready(&mut self, session: &str, starts_session: bool) -> bool {
+        self.allows_outbox_mutation(session, starts_session)
+    }
     /// Queues a write directly on the host (used by local non-journaled retry).
     fn write(&mut self, write: Write) -> bool;
     /// Builds the write used to send `prompt` to `session`.

@@ -33,6 +33,9 @@ pub struct RestoreTask {
 
 /// Undo on a removed prompt's toast.
 pub fn unwithdraw(host: &mut dyn QueueHost, session: &str, removed: Removed) {
+    if !host.allows_queue_mutation(session) {
+        return;
+    }
     // With no turn running a queued prompt would go now, which isn't what was removed.
     if !host.queue_can_wait(session) {
         return to_composer(host, session, removed, opencode_i18n::t!("rune.queue.restoredToComposer"), "");

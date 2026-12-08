@@ -1,5 +1,5 @@
 use opencode_kit::client::PathAttachment;
-use opencode_kit::model::Attachment;
+use opencode_kit::model::{Attachment, ComposerAccess};
 use rune::{KeyEvent, TextEdit, Transition};
 pub use session_view::composer::ComposerHost;
 
@@ -13,6 +13,12 @@ pub(super) mod touch;
 // Composer and status bar
 
 pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
+    // Before constructing either the editor or its separate queue/action region.
+    // The transcript remains readable (`session/composer/session-composer-region.tsx`).
+    let access = crate::session::meta::access::status(s);
+    if !access.allows_composer() {
+        return protected_composer(p, access);
+    }
     let (session_ver, is_child) = match &*s.route {
         Route::Session { id, .. } => (
             Some(crate::plugin_host::services::session_version(s, id)),
@@ -83,6 +89,22 @@ pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
             .children(queue)
             .child(body)
     })
+}
+
+fn protected_composer(p: &Pal, access: ComposerAccess) -> El {
+    let label = match access {
+        ComposerAccess::Checking => t!("rune.sessionAccess.checking"),
+        ComposerAccess::ReadOnly => t!("rune.sessionAccess.readOnly"),
+        _ => t!("rune.sessionAccess.unverified"),
+    };
+    let retry = (access == ComposerAccess::Unverified).then(|| {
+        opencode_ui::widgets::button(t!("common.retry").to_owned(), rune_kit::ButtonVariant::Ghost)
+            .on_press_tx(crate::session::meta::access::retry)
+            .build(opencode_ui::palette::kit(p))
+    });
+    row().key("protected-composer").w_full().center().gap(12.0).padding(16.0)
+        .child(text(label).color(p.muted).wrap())
+        .children(retry)
 }
 
 /// The composer. A timeline image dragged onto it attaches, as a file from Finder does; the page

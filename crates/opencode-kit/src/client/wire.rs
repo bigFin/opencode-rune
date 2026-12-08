@@ -239,6 +239,31 @@ pub enum Write {
     StartInNewWorktree { session: String, project: String, from: String, branch: Option<String>, prompt: Prompt },
 }
 
+impl Write {
+    /// Existing-session operations that must not be offered on a protected target.
+    /// Viewing the transcript is not a composer action; creates target a new session.
+    pub fn existing_mutation_target(&self) -> Option<&str> {
+        match self {
+            Self::Prompt { session, .. } | Self::Permission { session, .. } |
+            Self::Form { session, .. } | Self::CancelForm { session, .. } |
+            Self::Send { session, .. } | Self::Cancel { session, .. } |
+            Self::Deliver { session, .. } | Self::Shell { session, .. } |
+            Self::Rename { session, .. } | Self::Metadata { session, .. } |
+            Self::Background { session, .. } | Self::Compact { session, .. } |
+            Self::RevertStage { session, .. } | Self::TakeBack { session, .. } |
+            Self::SendFromRevert { session, .. } | Self::Fork { session, .. } |
+            Self::Interrupt(session) | Self::Delete(session) | Self::Archive(session) |
+            Self::Unarchive(session) | Self::RevertClear(session) | Self::RevertCommit(session) => Some(session),
+            Self::Tracked { write, .. } => write.existing_mutation_target(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Gated { write, .. } => write.existing_mutation_target(),
+            Self::Create { .. } | Self::Start { .. } | Self::StartAs { .. } |
+            Self::StartInNewWorktree { .. } | Self::OpenProject { .. } |
+            Self::View { .. } | Self::Reload => None,
+        }
+    }
+}
+
 /// Ordering lane for a [`Write`] (`worker.rs`):
 /// - `Session(id)`: ordered per-session mutations (prompts, shells, creates, reverts, forks, inbox,
 ///   metadata), keeping shells and prompts in Enter-press order (`packages/app/src/composer/submit.ts`).

@@ -63,7 +63,9 @@ impl AttachmentsHost for App {
     }
 
     fn land_upload(&mut self, draft: Option<&str>, attachment: PathAttachment) {
-        App::land_upload(self, draft, attachment);
+        if draft.is_none_or(|id| crate::session::meta::access::allows_session(self, id)) {
+            App::land_upload(self, draft, attachment);
+        }
     }
 
     fn auto_focus_composer(&self, tx: &Tx) -> bool {
@@ -77,7 +79,9 @@ impl AttachmentsHost for App {
 
 impl App {
     pub fn attach_path(&mut self, path: &Path) {
-        opencode_feature_composer_input::attachments::attach_path(self, path);
+        if self.has_composer() {
+            opencode_feature_composer_input::attachments::attach_path(self, path);
+        }
     }
 
     pub fn poll_uploads(&mut self, tx: &mut Tx) -> bool {
@@ -89,7 +93,19 @@ impl App {
     }
 
     pub fn pick_attachment(&mut self, tx: &mut Tx) {
-        opencode_feature_composer_input::attachments::pick_attachment(self, tx);
+        if !self.has_composer() {
+            return;
+        }
+        let route = rune::Tracked::version(&self.route);
+        let server = crate::servers::runtime::active(self).clone();
+        let options = pick_attachment_options(self);
+        tx.open_file(options, move |s: &mut App, result, tx: &mut Tx| {
+            if rune::Tracked::version(&s.route) == route
+                && crate::servers::runtime::active(s) == &server && s.has_composer()
+            {
+                handle_picked_attachment(s, result.map_err(|e| e.to_string()), tx);
+            }
+        });
     }
 }
 

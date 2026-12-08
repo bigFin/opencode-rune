@@ -106,7 +106,7 @@ impl App {
         // `session/composer/focus.tsx` #64418/#64504). A subagent's page waits for a click into its
         // composer, so its keys (E in the inbox, Esc) stay with the page, and a story's keys stay
         // with the storybook.
-        if !crate::auto_focus_composer(tx) {
+        if !self.has_composer() || !crate::auto_focus_composer(tx) {
             if rune::Tracked::untracked(&self.composer).focused { self.composer.focused = false; }
         } else if root == id && self.fixture_run.stage.is_none() && !self.dock_shown() {
             if rune::Tracked::untracked(&self.search).focused { self.search.focused = false; }

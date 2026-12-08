@@ -35,6 +35,9 @@ impl App {
     /// Sends the composer's prompt with explicit [`SubmitMode`] (`Default`, `Alternate`, or
     /// `QueueFirst`).
     pub fn submit_mode(&mut self, mode: SubmitMode, tx: &mut Tx) {
+        if !crate::session::meta::access::status(self).allows_composer() {
+            return;
+        }
         let alternate = mode == SubmitMode::Alternate;
         // An undo of a queued prompt holds the submit; a queued prompt open in the composer goes
         // back to the queue (Return / Alt+Return) or steers (Mod+Return) instead of a new send
@@ -104,6 +107,9 @@ impl App {
     }
 
     fn send_prompt(&mut self, mode: SubmitMode, tx: &mut Tx) {
+        if !crate::session::meta::access::status(self).allows_composer() {
+            return;
+        }
         let alternate = mode == SubmitMode::Alternate;
         // Held, not dropped, while the session still opens (`submit.rs`).
         if self.hold_submit(mode) { return; }
@@ -355,6 +361,9 @@ impl App {
     /// Desktop's `quote.send` (`composer/machine.ts` `quote`, `submit.ts:144-166`): a prompt of
     /// quote `key` alone, with its comment, in the delivery Return doesn't use.
     pub(crate) fn send_quote(&mut self, key: u64, tx: &mut Tx) -> Option<Option<String>> {
+        if !crate::session::meta::access::status(self).allows_composer() {
+            return None;
+        }
         self.send_comment(key, true, tx)
     }
 
@@ -430,6 +439,9 @@ impl App {
 
     /// Hands `w` to the server's writer: whether it went, or why this window has none to hand it to.
     fn offer(&mut self, w: Write) -> Result<bool, Unsent> {
+        if w.existing_mutation_target().is_some_and(|id| !crate::session::meta::access::allows_session(self, id)) {
+            return Err(Unsent::ReadOnly);
+        }
         if self.fixture_run.stage.is_some() {
             // A story's answers go nowhere; it acts as if they were sent.
             *self.diag.status = "Storybook: not sent".into();

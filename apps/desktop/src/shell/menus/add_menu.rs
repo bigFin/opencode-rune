@@ -172,7 +172,8 @@ impl App {
     pub fn has_composer(&self) -> bool {
         match &*self.route {
             Route::Draft(_) => true,
-            Route::Session { id, .. } => self.session(id).is_none_or(|i| i.parent.is_none()),
+            Route::Session { id, .. } => crate::session::meta::access::status(self).allows_composer()
+                && self.session(id).is_none_or(|i| i.parent.is_none()),
             Route::Home | Route::Automations => false,
         }
     }
@@ -185,7 +186,7 @@ impl App {
     }
 
     pub fn open_add_menu(&mut self, tx: &mut Tx) {
-        if self.kernel.slots.get(&ADD_MENU).shell() {
+        if !self.has_composer() || self.kernel.slots.get(&ADD_MENU).shell() {
             return;
         }
         let keyboard = tx.focus_visible();
@@ -199,6 +200,9 @@ impl App {
     pub fn choose_add(&mut self, item: Item, tx: &mut Tx) {
         tx.instant();
         self.close_add_menu(Close::Picked, tx);
+        if !self.has_composer() {
+            return;
+        }
         match item {
             Item::Attach => self.pick_attachment(tx),
             Item::Commands => self.open_commands(tx),
@@ -229,6 +233,9 @@ impl App {
     }
 
     pub fn enter_shell(&mut self, tx: &Tx) {
+        if !self.has_composer() {
+            return;
+        }
         self.composer_mode(Event::Shell);
         if crate::auto_focus_composer(tx) {
             self.composer.focused = true;
@@ -524,4 +531,3 @@ pub fn menu(s: &App, p: &Pal) -> Option<[El; 2]> {
     let scrim = if crate::popup::PRESS_ON_DOWN { scrim.press_on_down() } else { scrim };
     Some([scrim, menu])
 }
-

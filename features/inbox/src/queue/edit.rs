@@ -92,6 +92,9 @@ pub fn base_rows(host: &dyn QueueHost, session: &str) -> Vec<Row> {
 
 /// A row's words: the queued prompt goes into the composer (`edit.start`).
 pub fn edit_queued(host: &mut dyn QueueHost, session: &str, id: &str) -> bool {
+    if !host.allows_queue_mutation(session) {
+        return false;
+    }
     let Some(item) = host.inboxes().get(session).and_then(|i| i.queued().find(|i| i.id == id)).cloned() else { return false };
     let loaded = match model::inbox_payload(id) {
         Some(payload) => {
@@ -168,6 +171,9 @@ fn edit_first_queued(host: &mut dyn QueueHost) -> bool {
 /// back as the composer has it (`edit.confirm`).
 pub fn confirm_edit(host: &mut dyn QueueHost, alternate: bool) {
     let Some(session) = host.active_session_id().map(str::to_owned) else { return };
+    if !host.allows_queue_mutation(&session) {
+        return;
+    }
     let Some(original) = host.queue_ops().get(&session).and_then(|q| q.editing()).map(str::to_owned) else { return };
     let wire = host.edit_wire();
     let mut refs = host.composer_paths().to_vec();

@@ -3,6 +3,62 @@
 
 use serde_json::Value;
 
+/// A successful, recognized OpenAPI document can establish how omission is interpreted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SessionProjection {
+    Marked,
+    Stock,
+    #[default]
+    Unknown,
+}
+
+impl SessionProjection {
+    /// Match the TUI's compatibility rule, not an HTTP error, version or discovery flag.
+    pub fn from_openapi(doc: &Value) -> Self {
+        let version = doc["openapi"].as_str().unwrap_or_default();
+        let valid_version = version.strip_prefix("3.0.").or_else(|| version.strip_prefix("3.1."))
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+        let paths = &doc["paths"];
+        let schemas = &doc["components"]["schemas"];
+        let get = &paths["/api/session/{sessionID}"]["get"];
+        let envelope = &get["responses"]["200"]["content"]["application/json"]["schema"];
+        let data = &envelope["properties"]["data"]["$ref"];
+        let required = |schema: &Value, key: &str| schema["required"].as_array().is_some_and(|keys| keys.iter().any(|k| k == key));
+        if !valid_version || !doc["info"]["title"].is_string() || !doc["info"]["version"].is_string()
+            || !paths.is_object() || !schemas.is_object() || get["operationId"] != "session.get"
+            || envelope["type"] != "object" || !required(envelope, "data")
+        {
+            return Self::Unknown;
+        }
+        let marker = &schemas["Session.ReadInfo"]["properties"]["experimental"];
+        if data == "#/components/schemas/Session.ReadInfo" && required(marker, "readOnly")
+            && marker["properties"]["readOnly"]["enum"].as_array().is_some_and(|v| v.as_slice() == [Value::Bool(true)])
+        {
+            return Self::Marked;
+        }
+        let restore = "/api/experimental/external-session";
+        let has_restore = paths.as_object().is_some_and(|p| p.keys().any(|key| key == restore ||
+            key.strip_prefix(restore).is_some_and(|suffix| suffix.starts_with('/'))));
+        let stock = &schemas["Session.Info"];
+        if !has_restore && data == "#/components/schemas/Session.Info" && schemas.get("Session.ReadInfo").is_none()
+            && stock["type"] == "object" && stock["properties"].get("experimental").is_none()
+            && ["id", "projectID", "cost", "tokens", "time", "location"].iter().all(
+                |key| required(stock, key) && stock["properties"][*key].is_object())
+        {
+            return Self::Stock;
+        }
+        Self::Unknown
+    }
+
+    pub fn policy(self, known_read_only: bool) -> SessionReadPolicy {
+        if known_read_only || self == Self::Unknown {
+            SessionReadPolicy::AdoptedUnqualified
+        } else {
+            SessionReadPolicy::AdoptedQualified
+        }
+    }
+}
+
 /// Marker on any server record, including a list row. Absence is not proof of writability.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SessionReadMarker {
@@ -327,5 +383,38 @@ mod tests {
         assert!(!gate.complete_get(&first, Some(&info())));
         assert!(gate.complete_get(&retry, Some(&info())));
         assert_eq!(gate.access(), Writable);
+    }
+
+    #[test]
+    fn recognizes_stock_and_marker_but_never_qualifies_partial_restore_or_unknown() {
+        use super::SessionProjection::{self, Marked, Stock, Unknown};
+        let mut projection = json!({
+            "openapi": "3.1.0", "info": { "title": "OpenCode", "version": "fixture" },
+            "paths": { "/api/session/{sessionID}": { "get": { "operationId": "session.get",
+                "responses": { "200": { "content": { "application/json": { "schema": {
+                    "type": "object", "required": ["data"], "properties": {
+                        "data": { "$ref": "#/components/schemas/Session.Info" }
+                    }
+                }}}}}
+            }}},
+            "components": { "schemas": { "Session.Info": { "type": "object",
+                "required": ["id", "projectID", "cost", "tokens", "time", "location"],
+                "properties": { "id": {}, "projectID": {}, "cost": {}, "tokens": {}, "time": {}, "location": {} }
+            }}}
+        });
+        assert_eq!(SessionProjection::from_openapi(&projection), Stock);
+        let route = "/api/experimental/external-session/open";
+        projection["paths"][route] = json!({ "post": {} });
+        assert_eq!(SessionProjection::from_openapi(&projection), Unknown);
+        projection["paths"]["/api/session/{sessionID}"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["properties"]["data"]["$ref"] = json!("#/components/schemas/Session.ReadInfo");
+        projection["components"]["schemas"]["Session.ReadInfo"] = json!({ "properties": {
+            "experimental": { "required": ["readOnly"], "properties": { "readOnly": { "enum": [true] } } }
+        } });
+        assert_eq!(SessionProjection::from_openapi(&projection), Marked);
+        assert_eq!(SessionProjection::from_openapi(&Value::Null), Unknown);
+        assert_eq!(Stock.policy(false), AdoptedQualified);
+        assert_eq!(Marked.policy(true), AdoptedUnqualified);
+        assert_eq!(Unknown.policy(false), AdoptedUnqualified);
     }
 }

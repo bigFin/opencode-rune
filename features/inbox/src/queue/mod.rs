@@ -57,6 +57,11 @@ pub enum Offered {
 /// `&dyn QueueHost` / `&mut dyn QueueHost`. Generic `H: QueueHost + 'static` bounds appear
 /// strictly on `rune::El` view wrappers in [`view`].
 pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
+    /// Per-target composer access, independent of the focused tab.
+    fn allows_queue_mutation(&self, _session: &str) -> bool {
+        true
+    }
+
     /// Per-session server inbox items and waiting notices.
     fn inboxes(&self) -> &HashMap<String, Inbox>;
     /// Mutable per-session inbox map.
@@ -248,6 +253,9 @@ pub fn admit(host: &mut dyn QueueHost, session: &str, prompt: Prompt, delivery: 
 /// Like [`admit`], with `first = true` for `Alt+Enter` queue-first (`#63109`): queues the prompt
 /// at the front of the durable outbox and moves it ahead of existing queued prompts once admitted.
 pub fn admit_with(host: &mut dyn QueueHost, session: &str, mut prompt: Prompt, delivery: Delivery, first: bool) {
+    if !host.allows_queue_mutation(session) {
+        return;
+    }
     prompt.delivery = Some(delivery);
     let id = prompt.id.clone().unwrap_or_default();
     let files = host.composer_files().to_vec();
@@ -331,7 +339,7 @@ pub fn steer_first(host: &mut dyn QueueHost, session: &str) {
 /// The row [`steer_first`] would steer: the strip's first, unless it is pending or a change is
 /// on its way. A flight launched for it lands; with none, nothing flies.
 pub fn first_steerable(host: &dyn QueueHost, session: &str) -> Option<machine::Row> {
-    if host.queue_ops().get(session).is_some_and(|q| !matches!(q.state, machine::State::Idle)) {
+    if !host.allows_queue_mutation(session) || host.queue_ops().get(session).is_some_and(|q| !matches!(q.state, machine::State::Idle)) {
         return None;
     }
     edit::rows(host, session).into_iter().next().filter(|r| !r.pending)
@@ -385,6 +393,12 @@ fn queue_op(host: &mut dyn QueueHost, session: &str, operation: Operation) {
 
 /// Steps `session`'s queue state machine and applies every resulting effect.
 pub fn step_queue(host: &mut dyn QueueHost, session: &str, event: Event) {
+    if matches!(&event, Event::Requested { .. } | Event::FirstRequested { .. }
+        | Event::SteerFirstRequested { .. } | Event::UndoRequested { .. } | Event::ReorderRequested { .. })
+        && !host.allows_queue_mutation(session)
+    {
+        return;
+    }
     if let Event::Moved { moved, .. } = &event
         && let Some(sf) = host.send_failed_mut()
     {

@@ -2,13 +2,30 @@
 
 OpenCode commit `d01f047804971a34bce48241a804e096b3cb6370` projects
 `experimental: { readOnly: true }` on ordinary `session.get` and `session.list`
-records for external wrappers, even when discovery is disabled. Rune now
-retains that marker on `SessionInfo`. The pure `SessionAccess` model in
-`opencode-kit` decides if a view may expose its composer. **No Rune route or
-command uses that guard yet. Do not register the picker or open a wrapper in
-an unrestricted normal view.**
+records for external wrappers, even when discovery is disabled. Rune retains
+that marker and uses it to guard the session dock and its actions. The picker
+is still unregistered. `Tabs.Open` acknowledges a queued request, not a
+scope-checked session route commit; do not use it for external restore.
 
-## Native wiring that still needs to land
+## Native guard
+
+`session/meta/access.rs` checks the route version, server key, exact local
+session ID, and live connection identity. A new route is protected even before
+the polling system starts its read. A completed exact GET can enable composition
+only after the selected connection has advertised the marker or recognized stock
+OpenAPI contract. Cached rows and observations can withhold access, never grant
+it. Rune remembers positive markers by server key and session ID, even after
+closing the tab; later omission doesn't clear them.
+
+The whole mutating composer dock is replaced while access is pending, read-only,
+or unverified. The ordinary transcript stays available. Send, queue, and file
+attachment entry points check again rather than relying on missing UI. A saved
+outbox row for a different session waits for its own exact read; it does not
+inherit the foreground session's decision. Existing rows stay queued if that
+read doesn't qualify; reopening the destination and using Retry, or reconnecting,
+can trigger a new read.
+
+## Constraints for future navigation work
 
 1. **Enroll the destination before its first frame.** Put one read guard in a
    window `StateSlot`. Create its ticket from the server key, exact local
@@ -77,7 +94,7 @@ conversation metadata from it.
 
 ## Verify the staged model offline
 
-The seven tests live alongside `SessionAccess` and exercise the actual model.
+The tests live alongside `SessionAccess` and exercise the actual model.
 With a populated Rune workspace cache, run
 `cargo test --offline --locked -p opencode-kit --lib model::session_access::tests`.
 To run the same tests with only the cached Rust toolchain and `serde_json`,
@@ -105,9 +122,6 @@ EOF
 ```
 
 This standalone check does not compile the full model crate or a native UI.
-The native preflight, `cargo check --offline --locked -p opencode-desktop`,
-stopped before compilation with exit 101: `accesskit_atspi_common` uses the
-pinned git source `https://github.com/anomalyco/rune` at
-`08c30955eaa347911f18d0ce50bfb1f1037fa8b3`, which Cargo could not check out
-from its local cache in offline mode. No dependency was fetched and no
-desktop process was started.
+The desktop route and action tests live beside `session/meta/access.rs`;
+run them with `cargo test --locked -p opencode-desktop --lib
+session::meta::access::tests` in the isolated checkout.

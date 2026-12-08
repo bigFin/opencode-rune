@@ -167,6 +167,7 @@ impl App {
         self.recent_reload.step(Event::Listed, Instant::now());
         let viewed: HashMap<String, Option<i64>> = self.sessions.iter().map(|s| (s.id.clone(), s.viewed)).collect();
         for info in &mut list {
+            crate::session::meta::access::observe(self, info);
             if let Some(&old) = viewed.get(&info.id) { info.viewed = info.viewed.max(old); }
         }
         let here = crate::servers::runtime::active(self).clone();

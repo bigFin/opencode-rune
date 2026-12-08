@@ -150,6 +150,7 @@ pub enum Prepared {
 #[derive(Clone)]
 pub struct Server {
     pub base: String,
+    connection: u64,
     pub(crate) auth: Option<String>,
     pub(crate) media_refs: bool,
     /// Its files aren't this machine's even on a loopback address (a WSL distro's server, an SSH
@@ -169,6 +170,12 @@ impl std::fmt::Debug for Server {
 fn base64(input: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(input)
+}
+
+fn next_connection() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Appends `input`'s standard base64 to `out`, encoded in place.
@@ -194,19 +201,30 @@ impl Server {
             .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty())
             .map(|p| format!("Basic {}", base64(format!("opencode:{p}").as_bytes())));
-        Server { agent: std::sync::OnceLock::new(), base: clean, auth, media_refs: false, remote_files: false }
+        Server { connection: next_connection(), agent: std::sync::OnceLock::new(), base: clean, auth, media_refs: false, remote_files: false }
     }
 
     /// `base` with no password (not even the environment's), for a caller that brings its own.
     pub fn anonymous(base: &str) -> Server {
         let clean = base.trim_end_matches('/').to_owned();
-        Server { agent: std::sync::OnceLock::new(), base: clean, auth: None, media_refs: false, remote_files: false }
+        Server { connection: next_connection(), agent: std::sync::OnceLock::new(), base: clean, auth: None, media_refs: false, remote_files: false }
     }
 
     /// Uses `password` (a token from a connect link, say) in place of the one `new` found.
     pub fn with_password(mut self, password: &str) -> Server {
         self.auth = Some(format!("Basic {}", base64(format!("opencode:{}", password.trim()).as_bytes())));
+        self.connection = next_connection();
         self
+    }
+
+    /// Clones preserve this identity; a new connection or credentials never do.
+    pub fn connection_id(&self) -> u64 {
+        self.connection
+    }
+
+    /// Authoritative session access read; callers must bind its reply to the originating view.
+    pub fn read_session_access(&self, id: &str) -> Result<Value, WireError> {
+        self.get_json(&format!("/api/session/{}", encode_component(id)), None, Duration::from_secs(5)).map(|(json, _)| json)
     }
 
     /// The `Authorization` header value this connection sends, if any.

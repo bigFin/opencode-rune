@@ -282,6 +282,7 @@ pub fn build() -> Kernel<App> {
         .register_slot(&crate::open_story::OPEN_DEMO)
         .register_slot(&crate::session_catalog::CATALOG)
         .register_slot(&crate::session::meta::flags::FLAGS)
+        .register_slot(&crate::session::meta::access::ACCESS)
         .register_slot(&crate::shell::view::sidebar::recent::HOVERED_HEADER)
         .register_slot(&crate::events::TAIL_CHANGE)
         .register_slot(&crate::events::STREAM_GAPS)
@@ -441,6 +442,9 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     });
     b.schedule(stage::INGEST_SESSION_PRE, "flags.poll", |s, _, tx| {
         crate::session::meta::flags::poll(s, tx)
+    });
+    b.schedule(stage::INGEST_SESSION_PRE, "session_access.poll", |s, _, tx| {
+        crate::session::meta::access::poll(s, tx)
     });
 
     b.schedule(stage::INGEST_PAGES, "session_pages.poll", |s, _, tx| {

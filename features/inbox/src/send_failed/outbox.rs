@@ -253,6 +253,9 @@ fn persist_ids(host: &mut dyn SendFailedHost, ids: Vec<String>) {
 }
 
 fn enqueue_prompt_as(host: &mut dyn SendFailedHost, mut sent: Sent, write: Write, preparing: bool, first: bool) -> bool {
+    if !host.allows_outbox_mutation(&sent.session, matches!(&write, Write::StartAs { .. } | Write::StartInNewWorktree { .. })) {
+        return false;
+    }
     sent.operation = match write {
         Write::Send { .. } => Operation::Send,
         Write::StartAs { directory, .. } => Operation::Start(directory),
@@ -348,6 +351,9 @@ pub fn remap_first_after(host: &mut dyn SendFailedHost, session: &str, moved: &[
 /// Promotes a queued prompt that is still `Waiting` in the local outbox directly to `Steer`,
 /// ordering it ahead of waiting queued prompts and persisting the updated row durably.
 pub fn steer_waiting_outbox(host: &mut dyn SendFailedHost, session: &str, id: &str) -> bool {
+    if !host.allows_outbox_mutation(session, false) {
+        return false;
+    }
     let Some(at) = host
         .unsent()
         .sent
@@ -444,8 +450,12 @@ pub fn pump_outbox(host: &mut dyn SendFailedHost) -> bool {
         s.journaled && matches!(s.phase, Phase::Waiting { .. })
             && !host.is_queue_busy(&s.session) && blocked.insert(&s.session)
     }).filter_map(|s| s.prompt.clone().map(|prompt| (s.id.clone(), s.session.clone(), prompt, s.operation.clone()))).collect();
-    let changed = !ready.is_empty();
+    let mut changed = false;
     for (id, session, prompt, operation) in ready {
+        if !host.outbox_target_ready(&session, operation.creates()) {
+            continue;
+        }
+        changed = true;
         let by = host.peer_token();
         let now = host.clock();
         super::step_send(host, &id, Event::Send { by, now });
@@ -579,6 +589,9 @@ pub fn outbox_action(host: &mut dyn SendFailedHost, id: &str, action: &str) {
     let Some(s) = host.unsent().get(id).filter(|s| s.journaled).cloned() else {
         return;
     };
+    if kind != OutboxAction::Delete && !host.allows_outbox_mutation(&s.session, s.operation.creates()) {
+        return;
+    }
     match kind {
         OutboxAction::Retry => {
             if s.state() == State::Failed {

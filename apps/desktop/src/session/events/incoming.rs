@@ -110,6 +110,7 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
 fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
     match m {
         Incoming::Reconnected => {
+            crate::session::meta::access::connection_changed(s);
             tx.animated();
             crate::connect::picker_reads::refresh(s);
             s.windows_forgotten();
@@ -155,6 +156,7 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         Incoming::Failed(e) => failed(s, e, tx),
         Incoming::ActiveFailed(e) => reconnect::active_failed(s, &e, tx),
         Incoming::StreamDown(e) => {
+            crate::session::meta::access::connection_changed(s);
             let active_server = crate::servers::runtime::active(s).clone();
             #[cfg(not(target_arch = "wasm32"))]
             crate::surfaces::browser::rpc::on_sse_disconnected(s, &active_server);
@@ -162,6 +164,7 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             reconnect::stream_down(s, e, tx);
         }
         Incoming::Unanswered(e) => {
+            crate::session::meta::access::connection_changed(s);
             let active_server = crate::servers::runtime::active(s).clone();
             crate::plugin_host::bridge::servers::on_stream_down(s, &active_server, tx);
             reconnect::unanswered(s, e, tx);
@@ -218,6 +221,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             }
         }
         Incoming::Info(mut info) => {
+            crate::session::meta::access::observe(s, &info);
             let promoted = s.queue.starts.has(&info.id) && s.promote_start(&info.id, Some(info.clone()), tx);
             if rune::Tracked::untracked(&s.recent_page).would_record_info(&info) {
                 s.recent_page.record_info(&info);

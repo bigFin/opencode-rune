@@ -148,6 +148,11 @@ pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply) {
 }
 
 pub(super) fn run_queue_op(host: &mut dyn QueueHost, session: &str, attempt: Attempt, operation: Operation) {
+    if !host.allows_queue_mutation(session) {
+        let now = host.clock();
+        host.spawn_queue_job(QueueJob::DeferFailed { session: session.to_owned(), attempt, now });
+        return;
+    }
     let (s, id) = (session.to_owned(), operation.id().to_owned());
     let write = match &operation {
         Operation::Steer { .. } => Write::Deliver { session: s, item: id, delivery: Delivery::Steer },

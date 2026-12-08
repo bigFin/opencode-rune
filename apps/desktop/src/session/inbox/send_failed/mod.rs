@@ -82,6 +82,22 @@ impl SendFailedHost for App {
         }
     }
 
+    fn allows_outbox_mutation(&self, session: &str, starts_session: bool) -> bool {
+        if starts_session {
+            crate::session::meta::access::allows_start(self, session)
+        } else {
+            crate::session::meta::access::allows_session(self, session)
+        }
+    }
+
+    fn outbox_target_ready(&mut self, session: &str, starts_session: bool) -> bool {
+        if starts_session {
+            crate::session::meta::access::allows_start(self, session)
+        } else {
+            crate::session::meta::access::outbox_ready(self, session)
+        }
+    }
+
     fn write(&mut self, write: Write) -> bool {
         App::write(self, write)
     }

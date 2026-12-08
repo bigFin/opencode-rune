@@ -20,6 +20,10 @@ static QUEUE_DRAG: Slot<drag::Drag> = Slot::new();
 static QUEUE_RUNS: Slot<run::Runs> = Slot::new();
 
 impl QueueHost for App {
+    fn allows_queue_mutation(&self, session: &str) -> bool {
+        crate::session::meta::access::allows_session(self, session)
+    }
+
     fn inboxes(&self) -> &HashMap<String, Inbox> {
         &self.inboxes
     }
