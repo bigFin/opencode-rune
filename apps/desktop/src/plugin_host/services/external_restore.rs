@@ -138,14 +138,30 @@ fn qualify_first_send(
             .is_ok_and(|(status, json, _)| {
                 status == 200 && json == Some(serde_json::json!({"canSend": true}))
             });
-        if approved {
-            deliver(Box::new(move |app, tx| {
-                if binding.is_current(app) {
-                    *app.kernel.slots.get_mut(&FIRST_SEND) = Some(binding);
-                    tx.instant();
-                }
-            }));
-        }
+        deliver(Box::new(move |app, tx| {
+            if !approved {
+                return;
+            }
+            if binding.is_current(app) {
+                *app.kernel.slots.get_mut(&FIRST_SEND) = Some(binding);
+                tx.instant();
+                eprintln!("first-send fixture: exact binding ready");
+            } else {
+                eprintln!(
+                    "first-send fixture: approval stale (route={}, reconnect={}, vm={}, project={}, guard={})",
+                    Tracked::version(&app.route) == binding.scope.route,
+                    access::connection_epoch(app, &binding.scope.key) == binding.scope.epoch,
+                    app.plugins
+                        .running()
+                        .any(|(_, plugin)| plugin.half.is_builtin(PLUGIN)
+                            && plugin.half.adopted_vm.get() == Some(binding.vm)),
+                    app.project_at(&binding.scope.directory)
+                        .is_some_and(|p| p.id == binding.scope.project
+                            && p.directory == binding.scope.directory),
+                    access::status(app) == ComposerAccess::ReadOnly
+                );
+            }
+        }));
     });
 }
 
