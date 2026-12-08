@@ -1,5 +1,6 @@
 const { createPicker, present } = require("./picker");
 const { createExternalRestoreTransport } = require("./api");
+const { registerFirstSendFixture } = require("./first-send-dialog");
 
 const DIALOG = "picker";
 const TITLE = "Open external session";
@@ -200,6 +201,24 @@ function registerExternalRestoreWithServer(ctx, openBoundTab, ui) {
 function registerNativeExternalRestore(ctx, ui) {
     const native = ctx.GetService("ExternalRestore");
     if (!native.Enabled()) return;
+    if (native.FirstSendFixtureEnabled()) {
+        const sessions = ctx.GetService("Sessions");
+        const servers = ctx.GetService("Servers");
+        const tabs = ctx.GetService("Tabs");
+        const firstSend = registerFirstSendFixture(ctx, {
+            fixtureEnabled: () => native.FirstSendFixtureEnabled(),
+            readBinding: () => native.FirstSendBinding(),
+            bindingChanged: { Connect: (changed) => {
+                sessions.RoutedChanged.Connect(changed);
+                servers.Changed.Connect(changed);
+                tabs.Changed.Connect(changed);
+            } },
+        }, ui);
+        ctx.AddCommand({
+            id: "first-send", title: "Review first external message", hidden: true,
+            run: () => { if (native.FirstSendBinding()) return firstSend.openFromGuardedAction(); },
+        });
+    }
     const transport = createExternalRestoreTransport(ctx.GetService("Server"));
     const current = (scope) => native.Scope()?.stamp === scope.stamp;
     return registerExternalRestore(ctx, {
@@ -213,7 +232,7 @@ function registerNativeExternalRestore(ctx, ui) {
         list: (scope) => current(scope) ? transport.list(scope) : { status: "unavailable" },
         restore: (scope) => current(scope) ? transport.restore(scope) : { status: "unavailable" },
         openBoundTab: (binding, isCurrent) => isCurrent()
-            ? native.OpenAsync(binding.stamp, binding.nonce, binding.sessionId) : false,
+            ? native.OpenAsync(binding.stamp, binding.nonce, binding.sessionId, binding.adapterId, binding.externalId) : false,
     }, ui);
 }
 

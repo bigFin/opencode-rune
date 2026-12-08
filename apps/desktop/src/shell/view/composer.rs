@@ -17,7 +17,7 @@ pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
     // The transcript remains readable (`session/composer/session-composer-region.tsx`).
     let access = crate::session::meta::access::status(s);
     if !access.allows_composer() {
-        return protected_composer(p, access);
+        return protected_composer(s, p, access);
     }
     let (session_ver, is_child) = match &*s.route {
         Route::Session { id, .. } => (
@@ -91,7 +91,7 @@ pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
     })
 }
 
-fn protected_composer(p: &Pal, access: ComposerAccess) -> El {
+fn protected_composer(s: &App, p: &Pal, access: ComposerAccess) -> El {
     let label = match access {
         ComposerAccess::Checking => t!("rune.sessionAccess.checking"),
         ComposerAccess::ReadOnly => t!("rune.sessionAccess.readOnly"),
@@ -108,9 +108,16 @@ fn protected_composer(p: &Pal, access: ComposerAccess) -> El {
     } else {
         status
     };
+    use crate::plugin_host::services::external_restore;
+    let review = (access == ComposerAccess::ReadOnly && external_restore::offers_first_send(s)).then(|| {
+        opencode_ui::widgets::button("Review first external message", rune_kit::ButtonVariant::Ghost)
+            .on_press_tx(external_restore::open_first_send)
+            .build(opencode_ui::palette::kit(p))
+    });
     row().key("protected-composer").w_full().center().gap(12.0).padding(16.0)
         .child(status)
         .children(retry)
+        .children(review)
 }
 
 /// The composer. A timeline image dragged onto it attaches, as a file from Finder does; the page

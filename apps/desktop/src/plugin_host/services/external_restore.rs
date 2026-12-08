@@ -3,12 +3,15 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use opencode_kernel::Slot;
 use opencode_kit::client::Server;
-use opencode_kit::model::{SessionProjection, SessionReadMarker};
+use opencode_kit::model::{ComposerAccess, SessionProjection, SessionReadMarker};
 use opencode_kit::servers::ServerKey;
 use rune::{Tracked, Tx};
 
-use super::{Data, HostCtx, JsResult, Val, arg_str, async_method, method, record, with_app};
+use super::{
+    Data, HostCtx, JsResult, Val, arg_opt_str, arg_str, async_method, method, record, with_app,
+};
 use crate::plugin_host::{cx, requests, tasks};
 use crate::session::meta::access;
 use crate::{App, Source, servers::runtime};
@@ -16,8 +19,12 @@ use crate::{App, Source, servers::runtime};
 pub(super) const PLUGIN: &str = "external-restore";
 const DIALOG: &str = "picker";
 const DEADLINE: Duration = Duration::from_secs(5);
+const FIRST_SEND_ADAPTER: &str = "fixture-first-send";
+const FIRST_SEND_ROOT: &str = "/api/experimental/external-session/first-send-";
+const FIRST_SEND_COMMAND: &str = "external-restore.first-send";
+static FIRST_SEND: Slot<Option<FirstSendBinding>> = Slot::new();
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Scope {
     key: ServerKey,
     directory: String,
@@ -25,6 +32,143 @@ struct Scope {
     route: u64,
     connection: u64,
     epoch: u64,
+}
+
+#[derive(Clone)]
+struct FirstSendBinding {
+    scope: Scope,
+    local: String,
+    external: String,
+    vm: u64,
+}
+
+fn fixture_enabled() -> bool {
+    opted_in() && crate::harness_writes() && crate::flag("--external-first-send-fixture")
+}
+
+fn fixture_server(server: &Server) -> bool {
+    let Some(raw) = server.base.strip_prefix("http://127.0.0.1:") else {
+        return false;
+    };
+    raw.parse::<u16>()
+        .is_ok_and(|port| port > 0 && raw == port.to_string())
+        && crate::arg("--server").as_deref() == Some(server.base.as_str())
+        && server.auth_header().is_none()
+}
+
+impl FirstSendBinding {
+    fn is_current(&self, app: &App) -> bool {
+        let Source::Live { server, .. } = &*app.source else {
+            return false;
+        };
+        let scope = &self.scope;
+        fixture_enabled()
+            && fixture_server(server)
+            && runtime::active(app) == &scope.key
+            && !runtime::signed_out(&scope.key)
+            && !crate::reconnect::down(app)
+            && !app.settings_open()
+            && app.opening.is_none()
+            // A replacement VM has lost the controller's in-memory review and uncertainty locks.
+            && app.plugins.running().any(|(_, plugin)| plugin.half.is_builtin(PLUGIN)
+                && plugin.half.adopted_vm.get() == Some(self.vm))
+            && server.connection_id() == scope.connection
+            && access::connection_epoch(app, &scope.key) == scope.epoch
+            && Tracked::version(&app.route) == scope.route
+            && matches!(&*app.route, crate::Route::Session { server, id } if server == &scope.key && id == &self.local)
+            && app.project_at(&scope.directory).is_some_and(|p| p.id == scope.project && p.directory == scope.directory)
+            && access::status(app) == ComposerAccess::ReadOnly
+    }
+}
+
+fn first_send_contract(doc: &serde_json::Value) -> bool {
+    SessionProjection::supports_external_restore(doc)
+        && [
+            ("capability", "firstSendCapability"),
+            ("review", "firstSendReview"),
+            ("confirm", "firstSendConfirm"),
+            ("status", "firstSendStatus"),
+        ]
+        .into_iter()
+        .all(|(segment, op)| {
+            doc["paths"][format!("{FIRST_SEND_ROOT}{segment}")]["post"]["operationId"]
+                == format!("experimental.externalSession.{op}")
+        })
+}
+
+fn qualify_first_send(
+    app: &App,
+    mut scope: Scope,
+    local: String,
+    external: String,
+    server: Server,
+    vm: u64,
+) {
+    scope.route = Tracked::version(&app.route);
+    let binding = FirstSendBinding {
+        scope,
+        local,
+        external,
+        vm,
+    };
+    if !binding.is_current(app) {
+        return;
+    }
+    let deliver = app.deliverer();
+    tasks::run(move || {
+        if !server
+            .get_timeout("/openapi.json", DEADLINE)
+            .is_ok_and(|doc| first_send_contract(&doc))
+        {
+            return;
+        }
+        let path = format!(
+            "{FIRST_SEND_ROOT}capability?directory={}",
+            super::js::encode_uri(&binding.scope.directory)
+        );
+        let body = serde_json::json!({
+            "sessionID": binding.local, "adapterID": FIRST_SEND_ADAPTER, "externalSessionID": binding.external
+        });
+        let approved = server
+            .plugin_request("POST", &path, Some(body), None, &[], Some(DEADLINE))
+            .is_ok_and(|(status, json, _)| {
+                status == 200 && json == Some(serde_json::json!({"canSend": true}))
+            });
+        if approved {
+            deliver(Box::new(move |app, tx| {
+                if binding.is_current(app) {
+                    *app.kernel.slots.get_mut(&FIRST_SEND) = Some(binding);
+                    tx.instant();
+                }
+            }));
+        }
+    });
+}
+
+fn first_send_binding(app: &App) -> Option<&FirstSendBinding> {
+    if !fixture_enabled() {
+        return None;
+    }
+    app.kernel
+        .slots
+        .get(&FIRST_SEND)
+        .as_ref()
+        .filter(|binding| binding.is_current(app))
+}
+
+pub(crate) fn offers_first_send(app: &App) -> bool {
+    first_send_binding(app).is_some()
+}
+
+pub(crate) fn open_first_send(app: &mut App, tx: &mut Tx) {
+    if offers_first_send(app)
+        && app
+            .plugins
+            .listed()
+            .any(|(_, plugin)| plugin.half.is_builtin(PLUGIN))
+    {
+        crate::plugin_host::run_command(app, FIRST_SEND_COMMAND, tx);
+    }
 }
 
 impl Scope {
@@ -139,8 +283,31 @@ fn commit(
     true
 }
 
-pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
+pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<()> {
     method(ctx, obj, "Enabled", |_, _| Ok(Val::bool(opted_in())));
+    method(ctx, obj, "FirstSendFixtureEnabled", move |_, _| {
+        Ok(Val::bool(bundled && fixture_enabled()))
+    });
+    method(ctx, obj, "FirstSendBinding", move |ctx, _| {
+        with_app("ExternalRestore.FirstSendBinding", |app| {
+            let Some(binding) = bundled
+                .then(|| first_send_binding(app))
+                .flatten()
+                .filter(|binding| binding.vm == ctx.vm_id())
+            else {
+                return Ok(Val::NULL);
+            };
+            Ok(record(ctx, 7, |r| {
+                r.str("server", &super::session::server_id(&binding.scope.key));
+                r.str("directory", &binding.scope.directory);
+                r.str("projectId", &binding.scope.project);
+                r.str("sessionId", &binding.local);
+                r.str("adapterId", FIRST_SEND_ADAPTER);
+                r.str("externalId", &binding.external);
+                r.str("stamp", &binding.scope.stamp());
+            }))
+        })
+    });
     method(ctx, obj, "Eligible", |_, _| {
         cx::read(cx::Dep::ExternalRestore);
         with_app("ExternalRestore.Eligible", |app| {
@@ -197,10 +364,13 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
         }
         Ok(())
     })?;
-    async_method(ctx, obj, "OpenAsync", |ctx, args, done| {
+    async_method(ctx, obj, "OpenAsync", move |ctx, args, done| {
         let stamp = arg_str(ctx, args, 0)?;
         let nonce = arg_str(ctx, args, 1)?;
         let id = arg_str(ctx, args, 2)?;
+        let adapter = arg_opt_str(ctx, args, 3)?;
+        let external = arg_opt_str(ctx, args, 4)?;
+        let vm = ctx.vm_id();
         let origin = cx::with_app(|app| {
             let (scope, server) = Scope::current(app).filter(|_| opted_in())?;
             (local_id(&id) && scope.stamp() == stamp && picker_is_current(app, &nonce))
@@ -208,6 +378,15 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
         })
         .flatten();
         if let Some((scope, server, deliver)) = origin {
+            let external = external.filter(|external| {
+                bundled
+                    && fixture_enabled()
+                    && fixture_server(&server)
+                    && adapter.as_deref() == Some(FIRST_SEND_ADAPTER)
+                    && !external.trim().is_empty()
+                    && external.len() <= 4096
+                    && external != &id
+            });
             tasks::run(move || {
                 let verified = server.read_session_access(&id).is_ok_and(|json| {
                     SessionReadMarker::confirms_external(
@@ -218,7 +397,11 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
                     )
                 });
                 deliver(Box::new(move |app, tx| {
-                    done.complete(Data::Bool(commit(app, tx, &scope, &nonce, &id, verified)));
+                    let committed = commit(app, tx, &scope, &nonce, &id, verified);
+                    if committed && let Some(external) = external {
+                        qualify_first_send(app, scope, id, external, server, vm);
+                    }
+                    done.complete(Data::Bool(committed));
                 }));
             });
         } else {
