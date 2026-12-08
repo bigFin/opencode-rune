@@ -8,8 +8,8 @@ const otherServer = { ...here, server: "fixture-b" };
 const otherProject = { ...here, directory: "/fixture/other" };
 const ids = ["same-prefix-8761", "same-prefix-8762"];
 const adapters = [
-    { id: "browse", label: "Listing harness", canList: true },
-    { id: "manual", label: "Manual harness", canList: false },
+    { id: "browse", label: "Listing harness", canList: true, canRestore: true },
+    { id: "manual", label: "Manual harness", canList: false, canRestore: true },
 ];
 const rows = ids.map((externalId) => ({
     externalId, title: "Same title", directory: here.directory, updatedAt: "Yesterday",
@@ -77,6 +77,7 @@ test("the same directory and server are stale after a native scope stamp changes
     await run.start();
     await run.act("adapter", "manual");
     const pending = run.act("restore", "opaque");
+    await Promise.resolve();
     run.switchScope({ ...initial, stamp: "after" });
     answer();
     await pending;
@@ -154,6 +155,7 @@ test("switching server or project invalidates pending restore, even if scope swi
             const reply = Promise.withResolvers();
             const run = await manual({ restore: (request) => reply.promise.then(() => restored(request)) });
             const pending = run.act("restore", ids[0]);
+            await Promise.resolve();
             for (const scope of scopes) run.switchScope(scope);
             reply.resolve();
             await pending;
@@ -191,7 +193,7 @@ test("navigation failure retries the confirmed local binding without restoring a
     assert.deepEqual(run.calls.close, [true]);
 });
 
-test("the staged dialog filters by full ID and only explicit Open calls guarded navigation", async (t) => {
+test("the dialog filters by full ID and removes both open paths when a scoped refresh revokes restore", async (t) => {
     const queue = [];
     const originalTask = globalThis.task;
     globalThis.task = { spawn: (fn) => queue.push(fn()) };
@@ -206,6 +208,7 @@ test("the staged dialog filters by full ID and only explicit Open calls guarded 
     let dialog;
     let command;
     const calls = [];
+    let canRestore = true;
     const signal = { Connect() {}, Fire() {} };
     const services = {
         Dialog: { Open: () => { shown = true; }, Close: () => { shown = false; }, IsOpen: () => shown },
@@ -230,7 +233,7 @@ test("the staged dialog filters by full ID and only explicit Open calls guarded 
     }
     const find = (key) => flatten(dialog.render()).find((node) => node.props?.key === key);
     registerExternalRestore(ctx, {
-        discover,
+        discover: (scope) => ({ ...discover(scope), adapters: [{ ...adapters[0], canRestore }, adapters[1]] }),
         list: (request) => list(request),
         restore: (request) => { calls.push(["restore", request]); return restored(request); },
         openBoundTab: (target, isCurrent) => {
@@ -253,9 +256,83 @@ test("the staged dialog filters by full ID and only explicit Open calls guarded 
     assert(flatten(dialog.render()).some((node) => node.props === `Selected session ID: ${ids[1]}`));
     assert.deepEqual(calls, []);
     assert.equal(find("restore").props.disabled, false);
+    const cachedOpen = find("restore").props.onPress;
+    canRestore = false;
+    find("list").props.onPress();
+    await flush();
+    assert(flatten(dialog.render()).some((node) => typeof node.props === "string" &&
+        node.props.includes("New restores are unavailable")));
+    assert.equal(find("exact"), undefined);
+    assert.equal(find("restore"), undefined);
+    find(`restore-row-${ids[1]}`).props.onKey();
+    await flush();
+    find(`restore-row-${ids[1]}`).props.onPress();
+    cachedOpen();
+    await flush();
+    assert.deepEqual(calls, []);
+    canRestore = true;
+    find("list").props.onPress();
+    await flush();
+    assert.equal(find("restore").props.disabled, false);
     find("restore").props.onPress();
     await flush();
     const request = { ...here, adapterId: "browse", externalId: ids[1] };
     assert.deepEqual(calls, [["restore", request], ["open", binding(request)]]);
     assert.equal(shown, false);
+});
+
+test("browse-only activation dispatches nothing; pagination and refresh retain the scoped exact selection", async () => {
+    const scope = { ...otherServer, projectId: "project-b", stamp: "stamp-b", nonce: "nonce-b" };
+    const run = fixture({
+        discover: (request) => ({ ...discover(request), adapters: [{ ...adapters[0], canRestore: false }, adapters[1]] }),
+        list: (request) => ({ ...list(request), nextCursor: request.cursor ? undefined : " next " }),
+    }, scope);
+    await run.start();
+    await run.act("adapter", "browse");
+    await run.act("select", ids[1]);
+    await run.act("restore", ids[1]);
+    await run.act("exact");
+    assert.equal(run.calls.discover.length, 1);
+    assert.equal(run.calls.list.length, 1);
+    assert.equal(run.picker.state().phase, "browse");
+    await run.act("next-page");
+    await run.act("list");
+    assert.equal(run.picker.state().selected, ids[1]);
+    assert.deepEqual(run.calls.list, [undefined, " next ", undefined].map((cursor) => ({
+        ...scope, adapterId: "browse", ...(cursor === undefined ? {} : { cursor }),
+    })));
+    assert.deepEqual(run.calls.restore, []);
+    assert.deepEqual(run.calls.open, []);
+});
+
+test("the pre-open check fails closed on revocation, malformed catalog, and stale scope", async (t) => {
+    for (const reason of ["revoked", "unconfirmed", "wrong project", "stale", "listing revoked"]) {
+        await t.test(reason, async () => {
+            const hereProject = { ...here, projectId: "here" };
+            const reply = Promise.withResolvers();
+            let checks = 0;
+            const run = fixture({ discover: (scope) => ++checks === 1 ? discover(scope) : reply.promise }, hereProject);
+            await run.start();
+            await run.act("adapter", "browse");
+            await run.act("select", ids[0]);
+            const opening = run.act("restore");
+            if (reason === "stale") {
+                run.switchScope(otherServer);
+                run.switchScope(hereProject);
+            }
+            const confirmed = discover(hereProject);
+            if (reason === "revoked") confirmed.adapters = [{ ...adapters[0], canRestore: false }, adapters[1]];
+            if (reason === "listing revoked") confirmed.adapters = [{ ...adapters[0], canList: false }, adapters[1]];
+            if (reason === "unconfirmed") confirmed.adapters = [{ ...adapters[0], canRestore: undefined }];
+            if (reason === "wrong project") confirmed.projectId = "not-here";
+            reply.resolve(confirmed);
+            await opening;
+            assert.deepEqual(run.calls.restore, []);
+            assert.deepEqual(run.calls.open, []);
+            assert.equal(run.picker.state().phase, {
+                revoked: "browse", unconfirmed: "blocked", "wrong project": "blocked", stale: "stale", "listing revoked": "exact",
+            }[reason]);
+            if (reason === "revoked") assert.equal(run.picker.state().selected, ids[0]);
+        });
+    }
 });

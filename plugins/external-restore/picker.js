@@ -34,8 +34,9 @@ function distinct(items, key) {
 
 function catalog(value, scope) {
     if (!scopeMatches(value, scope) || value.status !== "ok" || !distinct(value.adapters, "id")) return null;
-    if (!value.adapters.every((item) => present(item.label) && typeof item.canList === "boolean")) return null;
-    return value.adapters.map(({ id, label, canList }) => ({ id, label, canList }));
+    if (!value.adapters.every((item) => present(item.label) && typeof item.canList === "boolean" &&
+        typeof item.canRestore === "boolean")) return null;
+    return value.adapters.map(({ id, label, canList, canRestore }) => ({ id, label, canList, canRestore }));
 }
 
 function sessions(value, request) {
@@ -115,6 +116,17 @@ const closed = { phase: "closed" };
 
 const MAX_LIST_PAGES = 10;
 
+function idle(state) {
+    const { scope, adapters, adapter } = state;
+    return { phase: adapter.canRestore ? "exact" : "blocked", scope, adapters, adapter };
+}
+
+function recheck(state, intent, externalId) {
+    return [{ phase: "rechecking", scope: state.scope, picker: state, intent, externalId }, {
+        type: "discover", request: state.scope,
+    }];
+}
+
 function listing(state, selected, cursor) {
     const { scope, adapters, adapter } = state;
     const previous = cursor === undefined ? null : state;
@@ -145,6 +157,32 @@ function step(state, event) {
     const { scope, adapters, adapter } = state;
     switch (event.type) {
         case "discovered": {
+            if (state.phase === "rechecking") {
+                const found = catalog(event.result, scope);
+                const previous = state.picker;
+                const chosen = found?.find((item) => item.id === previous.adapter.id);
+                if (!chosen) {
+                    // Do not retain any advertised authority from an unconfirmed catalog.
+                    if (!found) return [{
+                        phase: "blocked", scope, adapters: [],
+                        adapter: { ...previous.adapter, canRestore: false, canList: false },
+                        error: discoveryError(event.result) ?? "Could not confirm harness availability.",
+                    }];
+                    if (found.length === 0) return [{ phase: "unavailable", scope, error: discoveryError(event.result) }];
+                    return [{ phase: "choose", scope, adapters: found,
+                        error: "The selected harness is no longer offered in this project." }];
+                }
+                const next = { ...previous, adapters: found, adapter: chosen };
+                if (state.intent === "restore" && chosen.canRestore &&
+                    (previous.phase !== "browse" || chosen.canList)) {
+                    const request = { ...scope, adapterId: chosen.id, externalId: state.externalId };
+                    return [{ phase: "restoring", scope, request, picker: next }, { type: "restore", request }];
+                }
+                if (state.intent === "list" && chosen.canList) return listing(next, previous.selected ?? null);
+                if (previous.phase === "browse" && chosen.canList) return [next];
+                if (state.intent === "restore" && chosen.canList) return listing(next, null);
+                return [idle(next)];
+            }
             if (state.phase !== "discovering") return [state];
             const found = catalog(event.result, scope);
             if (!found || found.length === 0) return [{ phase: "unavailable", scope, error: discoveryError(event.result) }];
@@ -153,11 +191,11 @@ function step(state, event) {
             return [{ phase: "choose", scope: projectScoped, adapters: found }];
         }
         case "adapter": {
-            if (!["choose", "listing", "browse", "exact"].includes(state.phase)) return [state];
+            if (!["choose", "listing", "browse", "exact", "blocked"].includes(state.phase)) return [state];
             const chosen = adapters.find((item) => item.id === event.id);
             if (!chosen || chosen === adapter) return [state];
             const next = { scope, adapters, adapter: chosen };
-            return chosen.canList ? listing(next, null) : [{ phase: "exact", ...next }];
+            return chosen.canList ? listing(next, null) : [idle(next)];
         }
         case "listed": {
             if (state.phase !== "listing") return [state];
@@ -165,11 +203,13 @@ function step(state, event) {
             const page = sessions(event.result, request);
             if (page == null && state.previous) return [{
                 ...state.previous, nextCursor: undefined,
-                error: "Could not load another page. Refresh or enter an exact session ID.",
+                error: adapter.canRestore ? "Could not load another page. Refresh or enter an exact session ID." :
+                    "Could not load another page. Refresh the list to try again.",
             }];
             if (page == null) return [{
-                phase: "exact", scope, adapters, adapter,
-                error: "Could not list sessions in this project. Enter an exact ID or try listing again.",
+                ...idle(state),
+                error: adapter.canRestore ? "Could not list sessions in this project. Enter an exact ID or try listing again." :
+                    "Could not list sessions in this project. Refresh the list to try again.",
             }];
             const previous = state.previous;
             const seen = new Set(previous?.rows.map((row) => row.externalId) ?? []);
@@ -181,17 +221,18 @@ function step(state, event) {
             const selected = rows.some((row) => row.externalId === state.selected) ? state.selected : null;
             return [{ phase: "browse", scope, adapters, adapter, rows, selected, cursors,
                 nextCursor: stop ? undefined : next,
-                error: stop ? "Listing stopped here. Enter an exact ID to open a session not shown." : null }];
+                error: stop ? (adapter.canRestore ? "Listing stopped here. Enter an exact ID to open a session not shown." :
+                    "Listing stopped here. Refresh to browse from the first page.") : null }];
         }
         case "next-page":
             return state.phase === "browse" && present(state.nextCursor)
                 ? listing(state, state.selected, state.nextCursor) : [state];
         case "list": {
-            if (state.phase !== "browse" && state.phase !== "exact") return [state];
-            return adapter.canList ? listing(state, state.selected ?? null) : [state];
+            if (state.phase !== "browse" && state.phase !== "exact" && state.phase !== "blocked") return [state];
+            return recheck(state, "list");
         }
         case "exact": {
-            if (state.phase !== "browse" && state.phase !== "listing") return [state];
+            if ((state.phase !== "browse" && state.phase !== "listing") || !adapter.canRestore) return [state];
             return [{ phase: "exact", scope, adapters, adapter }];
         }
         case "select": {
@@ -200,10 +241,10 @@ function step(state, event) {
         }
         case "restore": {
             if (state.phase !== "browse" && state.phase !== "exact") return [state];
+            if (!adapter.canRestore) return [state];
             const externalId = state.phase === "browse" ? state.selected : event.id;
             if (!present(externalId)) return [state];
-            const request = { ...scope, adapterId: adapter.id, externalId };
-            return [{ phase: "restoring", scope, request, picker: state }, { type: "restore", request }];
+            return recheck(state, "restore", externalId);
         }
         case "restored": {
             if (state.phase !== "restoring") return [state];
@@ -250,7 +291,7 @@ function createPicker(hooks) {
     async function run(effect, source) {
         function isCurrent() {
             if (state !== source) return false;
-            if (effect.type !== "discover" && hooks.isVisible && !hooks.isVisible()) {
+            if (source.phase !== "discovering" && hooks.isVisible && !hooks.isVisible()) {
                 dispatch({ type: "cancel" });
                 return false;
             }

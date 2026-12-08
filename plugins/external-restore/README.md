@@ -1,20 +1,21 @@
-# External restore picker (not registered)
+# External session picker
 
-This directory has no `plugin.toml` or window entry point. It exposes
-`registerExternalRestore(ctx, hooks)` for a caller with explicit transport and
-guarded navigation, and `registerExternalRestoreWithServer(ctx, openBoundTab)`
-to supply the Rune HTTP transport without supplying navigation. Neither is
-called automatically.
+The bundled picker uses the native external-restore opt-in and guarded
+navigation. It can browse scoped Codex listings even when the server cannot
+create new wrappers. A browse-only row only selects an ID; it never sends a
+request. Existing local wrappers are reopened from the ordinary OpenCode
+session list, not by restoring them again. Antigravity remains manual exact-ID.
 
 The hooks use these **in-memory** values, not wire schemas:
 
 - `discover({server, directory, projectId?})` returns `{status: "ok", server,
-  directory, projectId?, adapters: [{id, label, canList}]}` for the configured
-  harnesses.
+  directory, projectId?, adapters: [{id, label, canList, canRestore}]}` for the
+  configured harnesses. Listing and exact restore are independent.
 - `list({server, directory, adapterId})` returns `{status: "ok", server,
   directory, adapterId, sessions: [{externalId, directory, title?, updatedAt?}]}`.
   Each row must belong to the captured directory. If listing fails, the picker
-  lets the user enter an exact ID. `updatedAt` is display text.
+  only offers exact ID entry if the adapter advertises exact restore.
+  `updatedAt` is display text.
 - `restore({server, directory, projectId?, adapterId, externalId})` returns
   `{status: "restored", server, directory, projectId?, adapterId, externalId, sessionId}`
   only for a confirmed binding. The client adapter must verify the actual
@@ -29,9 +30,8 @@ The hooks use these **in-memory** values, not wire schemas:
 
 ## HTTP transport
 
-`api.js` implements the catalog GET `/api/experimental/external-session` and
-the open POST `/api/experimental/external-session/open` from OpenCode commit
-`3d02e4aa6b2013c5775bcda328466de05648af10`. Each request uses the captured
+`api.js` implements the external-session catalog GET and the `/list` and
+`/open` POSTs. Each request uses the captured
 Rune server key and only `?directory=<encoded captured directory>` for scope.
 It uses the existing connection and authentication; it neither retries nor
 switches servers. The explicit GET timeout also bypasses Rune's retrying
@@ -43,24 +43,21 @@ directory. If Rune doesn't know the ID, the validated catalog supplies the
 expected ID for the open response. A canonicalized path that differs from
 the captured string is refused rather than guessed. An empty catalog shows
 no harness; if the server was still starting, reopening the picker can check
-again. The current API does not list sessions or request workspace placement;
-its adapters only allow exact-ID entry.
+again. Refresh and explicit Open each re-read the scoped catalog before any
+list refresh or restore. Open never dispatches when that check fails or no
+longer confirms the selected path. Responses from a dismissed or superseded
+picker never advance it. The server remains authoritative if availability
+changes after the check.
 
 The open response must also confirm the selected IDs and `readOnly: true`,
 `history: "unavailable"`. These fields confirm the opener response, **not**
-that the destination view is persistently read-only. Do not add a manifest
-or enable the command until the session view can verify that metadata and
-block ordinary composer submission. Rune's existing `Tabs.Open`
-returns a tab ID when it **queues** an open, not when the target route is
-confirmed. Its normal session view also enables the ordinary composer; the
-caller must not substitute an unguarded `Tabs.Open(binding)` for `openBoundTab`.
-The real integration needs a verified safe view that identifies the external
-binding and explains unavailable replay. This picker does not implement a
-composer or any prompt send. Cancel discards the picker result; it cannot undo
+that the destination view is persistently read-only. The native handoff must
+verify that marker on the exact local session and keep the ordinary composer
+blocked. The picker does not send a prompt. Cancel discards the picker result; it cannot undo
 an already-dispatched restore.
 
-See [the native read-only integration gate](RUNE-READ-ONLY.md) for the staged
-session read model and the route, composer, and shortcut wiring that remains.
+See [the native read-only integration gate](RUNE-READ-ONLY.md) and the
+[fixture-only first-send restrictions](RUNE-FIRST-SEND.md).
 
 ## Run the recording fixtures
 

@@ -38,7 +38,7 @@ function recorder(...answers) {
 test("uses one explicit Rune request per operation and preserves the exact directory and opaque IDs", async () => {
     const { transport, calls } = recorder(ok(goodCatalog()), ok(goodOpen));
     assert.deepEqual(await transport.discover(scope), {
-        status: "ok", ...scope, adapters: [{ id: adapter.id, label: adapter.name, canList: false }],
+        status: "ok", ...scope, adapters: [{ id: adapter.id, label: adapter.name, canList: false, canRestore: true }],
     });
     assert.deepEqual(await transport.list({ ...scope, ...selection }), { status: "unsupported" });
     assert.deepEqual(await transport.restore({ ...scope, ...selection }), {
@@ -89,14 +89,15 @@ test("empty catalog and 503 do not retry; explicit discovery can see a server be
     assert(calls.every(([method, , , options]) => method === "GET" && options.server === scope.server));
 });
 
-test("only a matching local catalog offering exact IDs is accepted", async () => {
+test("only a matching local catalog with explicit boolean capabilities is accepted", async () => {
     const samples = [
         { ...goodCatalog(), location: { ...location, projectID: "different-project" } },
         { ...goodCatalog(), location: { ...location, projectID: "" } },
         { ...goodCatalog(), location: { ...location, workspaceID: "remote" } },
         { ...goodCatalog(), location: { directory: location.directory, projectID: location.projectID } },
         goodCatalog([{ ...adapter, listing: "true" }]),
-        goodCatalog([{ ...adapter, exactID: false }]),
+        goodCatalog([{ ...adapter, exactID: "false" }]),
+        goodCatalog([{ ...adapter, exactID: undefined }]),
         goodCatalog([{ ...adapter, id: "" }]),
         goodCatalog([adapter, adapter]),
     ];
@@ -112,14 +113,15 @@ test("a listing-capable catalog still supports manual exact open without calling
     assert.deepEqual(calls.map(([method]) => method), ["GET", "POST"]);
 });
 
-test("list uses the exact scoped Codex DTO and never lists Antigravity", async () => {
-    const codex = { ...adapter, id: "codex-acp", listing: true };
+test("browse-only Codex coexists with exact-only Antigravity and uses the exact scoped list DTO", async () => {
+    const codex = { ...adapter, id: "codex-acp", listing: true, exactID: false };
     const agy = { ...adapter, id: "antigravity", listing: true };
     const cursor = " old +/? é ";
     const data = { adapterID: codex.id, sessions: [{ externalSessionID: selection.externalId, title: "Same" },
         { externalSessionID: "other" }], nextCursor: " next " };
     const { transport, calls } = recorder(ok(goodCatalog([codex, agy])), ok({ location, data }));
-    assert.deepEqual((await transport.discover(scope, true)).adapters.map((item) => item.canList), [true, false]);
+    assert.deepEqual((await transport.discover(scope, true)).adapters.map(({ canList, canRestore }) =>
+        [canList, canRestore]), [[true, false], [false, true]]);
     assert.deepEqual(await transport.list({ ...scope, adapterId: agy.id }), { status: "unsupported" });
     const result = await transport.list({ ...scope, adapterId: codex.id, cursor });
     assert.deepEqual(result.sessions.map((row) => row.externalId), [selection.externalId, "other"]);
@@ -278,7 +280,7 @@ test("staged wiring trusts only a routed project from the captured server and di
     ]) {
         await t.test(name, async () => {
             const wrongProject = { ...goodOpen, location: { ...location, projectID: "mismatch" } };
-            const run = recorder(ok(goodCatalog()), ok(wrongProject), ok(goodOpen));
+            const run = recorder(ok(goodCatalog()), ok(goodCatalog()), ok(wrongProject), ok(goodCatalog()), ok(goodOpen));
             const stage = stagedDialog(run.server, routed);
             await stage.open();
             assert.equal(Boolean(stage.node("restore-adapter")), accepted);
@@ -295,7 +297,7 @@ test("staged wiring trusts only a routed project from the captured server and di
             stage.node("restore").props.onPress();
             await drain();
             assert.deepEqual(stage.acknowledged, []);
-            assert.equal(run.calls.length, 2);
+            assert.equal(run.calls.length, 3);
             stage.node("restore").props.onPress(); // A separate user action, not a retry in the transport.
             await drain();
             assert.deepEqual(stage.acknowledged, [{
@@ -303,7 +305,7 @@ test("staged wiring trusts only a routed project from the captured server and di
             }]);
             assert(stage.node("retry-open"));
             assert(stage.shown());
-            assert.deepEqual(run.calls.map(([method]) => method), ["GET", "POST", "POST"]);
+            assert.deepEqual(run.calls.map(([method]) => method), ["GET", "GET", "POST", "GET", "POST"]);
         });
     }
     await t.test("same path with a new known project before dispatch", async () => {
@@ -322,7 +324,7 @@ test("staged wiring trusts only a routed project from the captured server and di
     });
     await t.test("same path with a new known project while open is pending", async () => {
         const reply = Promise.withResolvers();
-        const run = recorder(ok(goodCatalog()), reply.promise);
+        const run = recorder(ok(goodCatalog()), ok(goodCatalog()), reply.promise);
         const stage = stagedDialog(run.server, null);
         await stage.open();
         stage.node("restore-adapter").props.onChange({ value: adapter.id });

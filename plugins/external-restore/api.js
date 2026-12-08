@@ -132,10 +132,11 @@ function createExternalRestoreTransport(server) {
             const adapters = [];
             for (const item of data.adapters) {
                 if (!exactly(item, ["id", "name", "exactID", "listing"]) ||
-                    !validID(item.id, 256) || !present(item.name) || item.exactID !== true ||
+                    !validID(item.id, 256) || !present(item.name) || typeof item.exactID !== "boolean" ||
                     typeof item.listing !== "boolean" || seen.has(item.id)) return { status: "invalid-response" };
                 seen.add(item.id);
-                adapters.push({ id: item.id, label: item.name, canList: listingContract && item.listing && item.id === "codex-acp" });
+                adapters.push({ id: item.id, label: item.name, canRestore: item.exactID,
+                    canList: listingContract && item.listing && item.id === "codex-acp" });
             }
             return { status: "ok", ...result.scope, adapters };
         },

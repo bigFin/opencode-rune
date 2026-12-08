@@ -24,7 +24,7 @@ function render(ui, state, search, exact, act, cancel) {
     if (scope) {
         body.push(text(`Server: ${scope.server}\nProject: ${scope.directory}`, { color: "text-muted" }));
     }
-    if (["choose", "listing", "browse", "exact"].includes(phase)) {
+    if (["choose", "listing", "browse", "exact", "blocked"].includes(phase) && state.adapters.length) {
         body.push(ui.select({
             key: "restore-adapter",
             label: "Configured harness",
@@ -35,6 +35,9 @@ function render(ui, state, search, exact, act, cancel) {
         }));
     }
     if (state.error) status(state.error, true);
+    if (adapter && !adapter.canRestore) {
+        status(`New restores are unavailable for ${adapter.label}. Previously saved wrappers can still be opened from OpenCode sessions.`);
+    }
     switch (phase) {
         case "unavailable":
             if (!state.error) {
@@ -46,10 +49,14 @@ function render(ui, state, search, exact, act, cancel) {
             status("The server or project changed. No session was opened by this picker. Close it and use the command again in the intended project.", true);
             break;
         case "discovering": status("Checking for configured harnesses…"); break;
+        case "rechecking": status("Checking current harness availability…"); break;
         case "choose": status("Choose a configured harness to find an existing session."); break;
         case "listing":
             status(`Listing sessions in ${adapter.label}…`);
-            actions.push(button("exact", "Enter session ID", () => act({ type: "exact" })));
+            if (adapter.canRestore) actions.push(button("exact", "Enter session ID", () => act({ type: "exact" })));
+            break;
+        case "blocked":
+            actions.push(button("list", adapter.canList ? "Refresh list" : "Refresh availability", () => act({ type: "list" })));
             break;
         case "browse": {
             const query = search.Text().trim().toLowerCase();
@@ -86,8 +93,10 @@ function render(ui, state, search, exact, act, cancel) {
             if (state.selected != null) body.push(text(`Selected session ID: ${state.selected}`, { dir: "ltr" }));
             actions.push(button("list", "Refresh list", () => act({ type: "list" })));
             if (present(state.nextCursor)) actions.push(button("next-page", "Load more", () => act({ type: "next-page" })));
-            actions.push(button("exact", "Enter session ID", () => act({ type: "exact" })));
-            actions.push(button("restore", "Open existing session", () => act({ type: "restore" }), true, state.selected == null));
+            if (adapter.canRestore) {
+                actions.push(button("exact", "Enter session ID", () => act({ type: "exact" })));
+                actions.push(button("restore", "Open existing session", () => act({ type: "restore" }), true, state.selected == null));
+            }
             break;
         }
         case "exact":
@@ -177,7 +186,7 @@ function registerExternalRestore(ctx, hooks, ui = require("@opencode/ui")) {
     ctx.AddCommand({
         id: "open",
         title: TITLE,
-        description: "Open an existing session in a configured external harness",
+        description: "Browse or restore sessions in a configured external harness",
         enabled: hooks.eligible,
         run: async () => {
             if ((hooks.eligible && !hooks.eligible()) || Dialog.IsOpen(DIALOG)) return;
