@@ -89,7 +89,7 @@ function render(ui, state, search, exact, act, cancel) {
             break;
         }
         case "exact":
-            if (!adapter.canList) status(`${adapter.label} does not list sessions. Enter the exact ID from that harness.`);
+            if (!adapter.canList) status(`Enter the exact session ID from ${adapter.label}.`);
             body.push(ui.field({
                 key: "restore-external-id", editor: exact, label: "Exact session ID",
                 placeholder: "Exact session ID", dir: "ltr", w: "full",
@@ -133,6 +133,7 @@ function registerExternalRestore(ctx, hooks, ui = require("@opencode/ui")) {
     const search = ctx.CreateEditor("");
     const exact = ctx.CreateEditor("");
     function currentScope() {
+        if (hooks.readScope) return hooks.readScope();
         const server = Servers.Current();
         const directory = Composer.Directory();
         const routed = Sessions.Routed();
@@ -182,7 +183,7 @@ function registerExternalRestore(ctx, hooks, ui = require("@opencode/ui")) {
             picker.cancel();
             search.SetText("");
             exact.SetText("");
-            Dialog.Open(DIALOG);
+            Dialog.Open(DIALOG, scope?.nonce);
             await picker.start(scope);
         },
     });
@@ -195,4 +196,20 @@ function registerExternalRestoreWithServer(ctx, openBoundTab, ui) {
     return registerExternalRestore(ctx, { ...createExternalRestoreTransport(ctx.GetService("Server")), openBoundTab }, ui);
 }
 
-module.exports = { registerExternalRestore, registerExternalRestoreWithServer };
+function registerNativeExternalRestore(ctx, ui) {
+    const native = ctx.GetService("ExternalRestore");
+    if (!native.Enabled()) return;
+    const transport = createExternalRestoreTransport(ctx.GetService("Server"));
+    const current = (scope) => native.Scope()?.stamp === scope.stamp;
+    return registerExternalRestore(ctx, {
+        readScope: () => native.Scope(),
+        discover: async (scope) => await native.EligibleAsync(scope.stamp) && current(scope)
+            ? transport.discover(scope) : { status: "unavailable" },
+        list: transport.list,
+        restore: (scope) => current(scope) ? transport.restore(scope) : { status: "unavailable" },
+        openBoundTab: (binding, isCurrent) => isCurrent()
+            ? native.OpenAsync(binding.stamp, binding.nonce, binding.sessionId) : false,
+    }, ui);
+}
+
+module.exports = { registerExternalRestore, registerExternalRestoreWithServer, registerNativeExternalRestore };

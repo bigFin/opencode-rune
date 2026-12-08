@@ -12,6 +12,7 @@ pub mod browser_contract;
 pub mod comments;
 pub mod composer_state;
 pub mod diag;
+mod external_restore;
 mod i18n;
 pub mod images;
 mod net;
@@ -135,6 +136,8 @@ pub fn get_service(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str) -> JsResult
         "Toast" | "Popover" | "Dialog" | "Menu" | "Layout" | "Links" | "Commands"
         | "Notifications" => ui::build(ctx, vmx, name, obj)?,
         "Tabs" => tabs::build(ctx, vmx, obj)?,
+        "ExternalRestore" if vmx.half.kind == Kind::Window
+            && vmx.half.id.as_ref() == external_restore::PLUGIN => external_restore::build(ctx, obj)?,
         "App" | "System" => app::build(ctx, vmx, name, obj)?,
         "I18n" => i18n::build(ctx, vmx, obj)?,
         "Updater" => updater::build(ctx, vmx, obj)?,

@@ -13,7 +13,8 @@ function scopeMatches(value, scope) {
 
 function contextMatches(value, scope) {
     // A draft need not know its project ID; both API responses must still agree.
-    return locationMatches(value, scope) && (!present(value.projectId) || !present(scope.projectId) ||
+    return locationMatches(value, scope) && (!present(scope.stamp) || value.stamp === scope.stamp) &&
+        (!present(value.projectId) || !present(scope.projectId) ||
         value.projectId === scope.projectId);
 }
 
@@ -128,8 +129,9 @@ function opening(scope, confirmed) {
 function step(state, event) {
     if (event.type === "start" && state.phase === "closed") {
         if (!available(event.scope)) return [{ phase: "unavailable" }];
-        const { server, directory, projectId } = event.scope;
+        const { server, directory, projectId, stamp, nonce } = event.scope;
         const scope = present(projectId) ? { server, directory, projectId } : { server, directory };
+        if (present(stamp) && present(nonce)) Object.assign(scope, { stamp, nonce });
         return [{ phase: "discovering", scope }, { type: "discover", request: scope }];
     }
     if (state.phase === "closed" || (event.source != null && event.source !== state)) return [state];

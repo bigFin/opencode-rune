@@ -108,7 +108,7 @@ function createExternalRestoreTransport(server) {
             for (const item of data.adapters) {
                 if (!exactly(item, ["id", "name", "exactID", "listing"]) ||
                     !validID(item.id, 256) || !present(item.name) || item.exactID !== true ||
-                    item.listing !== false || seen.has(item.id)) return { status: "invalid-response" };
+                    typeof item.listing !== "boolean" || seen.has(item.id)) return { status: "invalid-response" };
                 seen.add(item.id);
                 adapters.push({ id: item.id, label: item.name, canList: false });
             }

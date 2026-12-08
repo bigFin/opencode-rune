@@ -27,6 +27,7 @@ pub(crate) struct Access {
     view: Option<View>,
     projection: Option<(u64, SessionProjection)>,
     outbox: HashMap<(ServerKey, String), (u64, Ticket, ComposerAccess)>,
+    connection_epochs: HashMap<ServerKey, u64>,
 }
 
 struct View {
@@ -121,6 +122,27 @@ fn remember(s: &App, server: &ServerKey, id: &str) {
             "true".into(),
         );
     }
+}
+
+pub(crate) fn connection_epoch(s: &App, server: &ServerKey) -> u64 {
+    s.kernel.slots.untracked(&ACCESS).connection_epochs.get(server).copied().unwrap_or_default()
+}
+
+/// The private restore handoff already checked an exact positive GET in this turn. Enroll it
+/// before changing the route, so neither the renderer nor an off-route writer can see an
+/// unrestricted target. No draft or delayed navigation can be returned as success.
+pub(crate) fn open_confirmed_external(s: &mut App, server: &ServerKey, id: &str, tx: &mut Tx) -> bool {
+    if !s.live() || id.is_empty() || runtime::active(s) != server || &runtime::current() != server {
+        return false;
+    }
+    remember(s, server, id);
+    *s.opening = None;
+    s.open_now(id, tx);
+    s.open_page(id, tx);
+    s.land_place(id, tx);
+    s.fetch_info(id);
+    matches!(&*s.route, Route::Session { server: routed, id: local } if routed == server && local == id)
+        && status(s) == ComposerAccess::ReadOnly
 }
 
 pub(crate) fn observe(s: &App, info: &opencode_kit::model::SessionInfo) {
@@ -293,6 +315,7 @@ pub(crate) fn connection_changed(s: &mut App) {
     };
     let connection = connection.connection_id();
     let slot = s.kernel.slots.get_mut(&ACCESS);
+    *slot.connection_epochs.entry(server.clone()).or_default() += 1;
     slot.outbox.retain(|(key, _), _| key != &server);
     if slot.projection.is_some_and(|(id, _)| id == connection) {
         slot.projection = None;

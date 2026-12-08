@@ -95,7 +95,7 @@ test("only a matching local catalog offering exact IDs is accepted", async () =>
         { ...goodCatalog(), location: { ...location, projectID: "" } },
         { ...goodCatalog(), location: { ...location, workspaceID: "remote" } },
         { ...goodCatalog(), location: { directory: location.directory, projectID: location.projectID } },
-        goodCatalog([{ ...adapter, listing: true }]),
+        goodCatalog([{ ...adapter, listing: "true" }]),
         goodCatalog([{ ...adapter, exactID: false }]),
         goodCatalog([{ ...adapter, id: "" }]),
         goodCatalog([adapter, adapter]),
@@ -103,6 +103,13 @@ test("only a matching local catalog offering exact IDs is accepted", async () =>
     const { transport, calls } = recorder(...samples.map(ok));
     for (const _ of samples) assert.deepEqual(await transport.discover(scope), { status: "invalid-response" });
     assert.equal(calls.length, samples.length);
+});
+
+test("a listing-capable catalog still supports manual exact open without calling list", async () => {
+    const { transport, calls } = recorder(ok(goodCatalog([{ ...adapter, listing: true }])), ok(goodOpen));
+    assert.equal((await transport.discover(scope)).adapters[0].canList, false);
+    assert.equal((await transport.restore({ ...scope, ...selection })).sessionId, localID);
+    assert.deepEqual(calls.map(([method]) => method), ["GET", "POST"]);
 });
 
 test("open rejects every partial or mismatched 200, including at the same path with a different project", async () => {

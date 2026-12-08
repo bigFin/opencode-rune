@@ -13,6 +13,14 @@ pub enum SessionProjection {
 }
 
 impl SessionProjection {
+    /// External discovery needs both restore operations as well as the read-only projection.
+    pub fn supports_external_restore(doc: &Value) -> bool {
+        let paths = &doc["paths"];
+        Self::from_openapi(doc) == Self::Marked
+            && paths["/api/experimental/external-session"]["get"].is_object()
+            && paths["/api/experimental/external-session/open"]["post"].is_object()
+    }
+
     /// Match the TUI's compatibility rule, not an HTTP error, version or discovery flag.
     pub fn from_openapi(doc: &Value) -> Self {
         let version = doc["openapi"].as_str().unwrap_or_default();
@@ -71,6 +79,17 @@ pub enum SessionReadMarker {
 }
 
 impl SessionReadMarker {
+    /// A fresh, exact read of a root wrapper in the caller's pinned project and directory.
+    /// This is not the restore operation's response or a cached session-list row.
+    pub fn confirms_external(body: &Value, id: &str, project: &str, directory: &str) -> bool {
+        let data = &body["data"];
+        get_marker(body, id) == Some(Self::ReadOnly)
+            && data["projectID"] == project
+            && data["location"]["directory"] == directory
+            && data["location"]["workspaceID"].is_null()
+            && data["parentID"].is_null()
+    }
+
     pub fn from_record(record: &Value) -> Self {
         if !record.is_object() {
             return Self::Unrecognized;
@@ -281,6 +300,24 @@ mod tests {
                 SessionReadMarker::from_record(&marker(bad)["data"]),
                 Unrecognized
             );
+        }
+    }
+
+    #[test]
+    fn handoff_requires_an_exact_marked_root_in_the_pinned_location() {
+        let exact = |v| SessionReadMarker::confirms_external(v, "ses_local", "project-fixture", "/fixture");
+        let marked = marker(json!({ "readOnly": true }));
+        assert!(exact(&marked));
+        assert!(!exact(&info()));
+        for (field, value) in [
+            ("id", json!("ses_sibling")), ("parentID", json!("ses_parent")),
+            ("projectID", json!("other-project")), ("time", Value::Null),
+            ("location", json!({ "directory": "/elsewhere" })),
+            ("location", json!({ "directory": "/fixture", "workspaceID": "other" })),
+        ] {
+            let mut changed = marked.clone();
+            changed["data"][field] = value;
+            assert!(!exact(&changed), "{field}");
         }
     }
 

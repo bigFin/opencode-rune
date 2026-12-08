@@ -51,6 +51,20 @@ async function manual(overrides) {
     return run;
 }
 
+test("the same directory and server are stale after a native scope stamp changes", async () => {
+    const initial = { ...here, projectId: "project-a", stamp: "before", nonce: "one" };
+    let answer;
+    const run = fixture({ restore: (req) => new Promise((resolve) => { answer = () => resolve(restored(req)); }) }, initial);
+    await run.start();
+    await run.act("adapter", "manual");
+    const pending = run.act("restore", "opaque");
+    run.switchScope({ ...initial, stamp: "after" });
+    answer();
+    await pending;
+    assert.equal(run.picker.state().phase, "stale");
+    assert.equal(run.calls.open.length, 0);
+});
+
 test("same-title rows stay distinct on refresh and restore the selected ID on the captured server", async () => {
     let currentRows = rows;
     const run = fixture({ list: (request) => list(request, currentRows) }, otherServer);
