@@ -24,6 +24,10 @@ const FIRST_SEND_ROOT: &str = "/api/experimental/external-session/first-send-";
 const FIRST_SEND_COMMAND: &str = "external-restore.first-send";
 static FIRST_SEND: Slot<Option<FirstSendBinding>> = Slot::new();
 
+pub(crate) fn register_first_send_slot(builder: &mut opencode_kernel::KernelBuilder<App>) {
+    builder.register_slot(&FIRST_SEND);
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Scope {
     key: ServerKey,
