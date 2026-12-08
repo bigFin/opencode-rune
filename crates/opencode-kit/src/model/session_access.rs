@@ -305,7 +305,7 @@ mod tests {
 
     #[test]
     fn handoff_requires_an_exact_marked_root_in_the_pinned_location() {
-        let exact = |v| SessionReadMarker::confirms_external(v, "ses_local", "project-fixture", "/fixture");
+        let exact = |v: &Value| SessionReadMarker::confirms_external(v, "ses_local", "project-fixture", "/fixture");
         let marked = marker(json!({ "readOnly": true }));
         assert!(exact(&marked));
         assert!(!exact(&info()));
