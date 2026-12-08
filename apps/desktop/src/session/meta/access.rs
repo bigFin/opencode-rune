@@ -477,6 +477,8 @@ mod tests {
                 .is_err()
             );
             assert!(!app.edit_queued(id, "msg_test"));
+            assert!(!crate::quote::QuoteHost::can_send_comment(&app));
+            assert!(crate::quote::QuoteHost::quote_session(&app).is_none());
             assert!(!crate::type_to_compose::can_paste_in(
                 &app,
                 &Some(id.into()),
@@ -534,6 +536,75 @@ mod tests {
             "cost": 0, "time": { "created": 100, "updated": 100 },
             "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } }
         }})
+    }
+
+    #[test]
+    fn delayed_authoritative_get_keeps_the_direct_route_protected() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, mpsc};
+
+        let (mut app, writes) = live();
+        let session = "ses_wire_fixture";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (requested, get) = mpsc::channel();
+        let (release, waiting) = mpsc::channel();
+        let limit = Duration::from_secs(3);
+        let server = std::thread::spawn(move || {
+            for (path, code, json) in [
+                (format!("/api/session/{session}"), "200 OK", {
+                    let mut json = body(session);
+                    json["data"]["experimental"] = serde_json::json!({ "readOnly": true });
+                    json.to_string()
+                }),
+                ("/openapi.json".into(), "404 Not Found", "{}".into()),
+            ] {
+                let (mut tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(limit)).unwrap();
+                let mut reader = BufReader::new(&tcp);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), format!("GET {path} HTTP/1.1"));
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                if path.starts_with("/api/session/") {
+                    requested.send(()).unwrap();
+                    waiting.recv_timeout(limit).unwrap();
+                }
+                write!(tcp, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len()).unwrap();
+            }
+        });
+        let Source::Live {
+            server: selected, ..
+        } = &mut *app.source
+        else {
+            unreachable!()
+        };
+        *selected = Server::anonymous(&url);
+        *app.route = Route::session(runtime::active(&app).clone(), session);
+        let (wake, reply) = mpsc::channel();
+        *app.waker = Some(Arc::new(move || {
+            wake.send(()).ok();
+        }));
+        let mut tx = Tx::default();
+        assert_eq!(status(&app), ComposerAccess::Checking);
+        assert!(poll(&mut app, &mut tx));
+        get.recv_timeout(limit).unwrap();
+        assert_eq!(status(&app), ComposerAccess::Checking);
+        assert!(!app.has_composer());
+        release.send(()).unwrap();
+        reply.recv_timeout(limit).unwrap();
+        assert!(app.poll_server_jobs(&mut tx));
+        server.join().unwrap();
+        assert_eq!(status(&app), ComposerAccess::ReadOnly);
+        assert!(!app.has_composer());
+        assert!(writes.try_recv().is_err());
     }
 
     #[test]

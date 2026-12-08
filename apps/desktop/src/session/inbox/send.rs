@@ -361,9 +361,6 @@ impl App {
     /// Desktop's `quote.send` (`composer/machine.ts` `quote`, `submit.ts:144-166`): a prompt of
     /// quote `key` alone, with its comment, in the delivery Return doesn't use.
     pub(crate) fn send_quote(&mut self, key: u64, tx: &mut Tx) -> Option<Option<String>> {
-        if !crate::session::meta::access::status(self).allows_composer() {
-            return None;
-        }
         self.send_comment(key, true, tx)
     }
 
@@ -373,6 +370,9 @@ impl App {
     /// `SubmitMode::Alternate` when `alternate` is true (timeline/terminal quotes) and
     /// `SubmitMode::Default` when false (browser, file, review comments — Enter's delivery).
     pub(crate) fn send_comment(&mut self, key: u64, alternate: bool, tx: &mut Tx) -> Option<Option<String>> {
+        if !crate::session::meta::access::status(self).allows_composer() {
+            return None;
+        }
         let quote = self.kernel.slots.get(&crate::quote::QUOTE).items.iter().find(|q| q.key == key)?.clone();
         let before = self.newest_send(None);
         // What the composer holds steps aside while the comment goes on its own.

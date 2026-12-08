@@ -98,10 +98,18 @@ impl App {
         }
         let route = rune::Tracked::version(&self.route);
         let server = crate::servers::runtime::active(self).clone();
+        let connection = match &*self.source {
+            Source::Live { server, .. } => Some(server.connection_id()),
+            Source::Fixture => None,
+        };
         let options = pick_attachment_options(self);
         tx.open_file(options, move |s: &mut App, result, tx: &mut Tx| {
+            let same_connection = match &*s.source {
+                Source::Live { server, .. } => connection == Some(server.connection_id()),
+                Source::Fixture => connection.is_none(),
+            };
             if rune::Tracked::version(&s.route) == route
-                && crate::servers::runtime::active(s) == &server && s.has_composer()
+                && crate::servers::runtime::active(s) == &server && same_connection && s.has_composer()
             {
                 handle_picked_attachment(s, result.map_err(|e| e.to_string()), tx);
             }
