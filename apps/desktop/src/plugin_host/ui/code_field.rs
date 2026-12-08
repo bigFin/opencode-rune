@@ -69,11 +69,16 @@ pub(super) fn build(
         .selection_style(p.field_selection)
         .color(if disabled { p.faint } else { p.text })
         .line_home_end(true)
+        .return_inserts_newline(a.flag("multiline"))
         .read_only(read_only || disabled)
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .dir(dir(a).unwrap_or(if mono { rune::Direction::Ltr } else { rune::Direction::Auto }));
+
+    if let Some(label) = a.string("label") {
+        input = input.label(label.to_owned());
+    }
 
     // Disable soft-wrapping when line numbers are enabled so every logical line stays 1:1 with the gutter.
     if line_numbers {
