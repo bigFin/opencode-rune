@@ -1,0 +1,217 @@
+const { captureBinding, sameBinding, validDraft } = require("./first-send-api");
+
+const CLOSED = Object.freeze({ phase: "closed" });
+const UNKNOWN = Object.freeze({ status: "unknown" });
+const STALE = "The guarded session or connection changed. Reopen first send in the intended tab.";
+const BUSY = "This session is still open in its original harness. No prompt was sent. Close it there, read status, then review the draft again.";
+const UNAVAILABLE = "First send is unavailable for this binding.";
+const NO_STATUS = "Could not read first-send status. This read did not send a prompt.";
+
+function terminal(value) {
+    return value != null && ["acknowledged", "unknown", "prior-attempt"].includes(value.status);
+}
+
+function retryable(value) {
+    return value != null && ["not-started", "not-attempted"].includes(value.status);
+}
+
+// The external target, not the local wrapper or route generation, owns the
+// attempt. Keeping this lock across journeys is conservative; the server owns
+// durable and cross-client fencing.
+function target(binding) {
+    return JSON.stringify([binding.server, binding.directory, binding.projectId, binding.adapterId, binding.externalId]);
+}
+
+function editing(state, message) {
+    return { phase: "edit", binding: state.binding, message };
+}
+
+function locked(state, receipt, message) {
+    return { phase: "locked", binding: state.binding, grant: state.grant, receipt, message };
+}
+
+function reading(state, message) {
+    return [{ phase: "reading", binding: state.binding, grant: state.grant, message }, { type: "status" }];
+}
+
+// Every state object is a generation. Async completions and UI actions apply
+// only to the state that issued them. The review token never enters the view.
+function step(state, event) {
+    if (event.source && event.source !== state) return [state];
+    if (event.type === "close") return [CLOSED];
+    if (state === CLOSED) {
+        if (event.type !== "open") return [state];
+        return [{ phase: "checking", binding: event.binding }, { type: "capability" }];
+    }
+    const { phase, binding } = state;
+    switch (event.type) {
+        case "stale":
+            return binding ? [{ phase: "stale", message: STALE }] : [state];
+        case "capability":
+            if (phase !== "checking") break;
+            if (!event.result) return [locked(state, event.attempt, UNAVAILABLE)];
+            return reading({ binding, grant: event.result.canSend });
+        case "status":
+            if (phase !== "reading") break;
+            if (event.attempt) return [locked(state, event.attempt, event.result ? undefined : NO_STATUS)];
+            if (!event.result) return [locked(state, null, NO_STATUS)];
+            if (state.grant === true && retryable(event.result)) return [editing(state, state.message)];
+            return [locked(state, event.result, state.grant !== true ? UNAVAILABLE : undefined)];
+        case "read":
+            if (phase === "locked") return reading(state);
+            break;
+        case "review":
+            if (phase !== "edit") break;
+            if (event.attempt) return [locked({ binding, grant: true }, event.attempt)];
+            if (!validDraft(event.text)) return [editing(state, "Enter nonblank text of at most 32 KiB.")];
+            return [{ phase: "preparing", binding, text: event.text }, { type: "review", text: event.text }];
+        case "reviewed":
+            if (phase !== "preparing") break;
+            if (event.result?.reason === "slot-unavailable") {
+                return [locked({ binding, grant: true }, null, "The first-send slot changed. Read status before reviewing again.")];
+            }
+            if (event.text !== state.text) return [editing(state, "The draft changed. Take a fresh review.")];
+            if (!event.review) return [editing(state, "Could not prepare a valid review. No prompt was sent.")];
+            return [{ phase: "review", binding, text: state.text, review: event.review }];
+        case "back":
+            if (phase === "review") return [editing(state)];
+            break;
+        case "confirm":
+            if (phase !== "review") break;
+            if (event.attempt) return [locked({ binding, grant: true }, event.attempt)];
+            if (event.text !== state.text) return [editing(state, "The draft changed. Take a fresh review.")];
+            if (state.review.expiresAt <= event.now) return [editing(state, "This review expired. Take a fresh review.")];
+            return [{ phase: "sending", binding, grant: true }, { type: "confirm", text: state.text, review: state.review }];
+        case "confirmed":
+            if (phase !== "sending") break;
+            if (event.result?.status === "rejected") {
+                return [locked(state, null, event.result.reason === "busy" ? BUSY :
+                    "The server rejected this confirmation before sending. Read status, then take a fresh review if available.")];
+            }
+            if (!event.result) return reading(state);
+            return [locked(state, event.result)];
+    }
+    return [state];
+}
+
+// A short, negative-only fingerprint avoids retaining discarded bearer
+// tokens. A collision can only refuse a review; it never authorizes one.
+function fingerprint(token) {
+    let hash = 2166136261;
+    const lower = token.toLowerCase();
+    for (let i = 0; i < lower.length; i += 1) hash = Math.imul(hash ^ lower.charCodeAt(i), 16777619);
+    return hash;
+}
+
+function createFirstSendController(hooks) {
+    const attempts = new Map();
+    const seenReviews = new Set();
+    let state = CLOSED;
+    let view = CLOSED;
+
+    function remembered(binding) {
+        const entry = binding && attempts.get(target(binding));
+        if (!entry) return null;
+        if (entry.sessionId === binding.sessionId || ["prior-attempt", "submitting"].includes(entry.receipt.status)) return entry.receipt;
+        return { status: "prior-attempt", outcome: entry.receipt.status === "acknowledged" ? "acknowledged" : "unknown" };
+    }
+    function remember(binding, receipt) {
+        if (terminal(receipt) || receipt.status === "submitting") {
+            attempts.set(target(binding), { sessionId: binding.sessionId, receipt });
+        }
+    }
+    function current(source, opening = false) {
+        if (state !== source) return false;
+        if (!opening && !hooks.isVisible()) {
+            dispatch({ type: "close" });
+            return false;
+        }
+        if (!sameBinding(source.binding, hooks.readBinding())) {
+            dispatch({ type: "stale" });
+            return false;
+        }
+        return true;
+    }
+    function dispatch(event) {
+        const [next, effect] = step(state, event);
+        if (next === state) return;
+        state = next;
+        const { phase, binding, message } = next;
+        // Public display data only. No raw replies or bearer tokens. In
+        // particular the sending and status phases do not retain the text.
+        const result = next.receipt ?? (phase === "reading" || phase === "checking" ? remembered(binding) : null);
+        view = next === CLOSED ? CLOSED : Object.freeze({
+            phase, binding, message, receipt: result && Object.freeze({ ...result }),
+            preview: phase === "review" ? next.text : undefined,
+        });
+        hooks.changed(view);
+        if (effect) return run(next, effect);
+    }
+    async function run(source, effect) {
+        const { binding } = source;
+        if (!current(source, effect.type === "capability")) return;
+        const old = remembered(binding);
+        if (effect.type === "confirm") remember(binding, { status: "submitting" });
+        let result = null;
+        try {
+            if (effect.type === "confirm") result = await hooks.transport.confirm(binding, effect.text, effect.review);
+            else if (effect.type === "review") result = await hooks.transport.review(binding, effect.text);
+            else result = await hooks.transport[effect.type](binding);
+        } catch {
+            // A rejected Promise has the same uncertainty as a lost HTTP reply.
+        }
+        // Settle a dispatched confirmation even if its tab or dialog went
+        // away. Do not start a status read on a new connection or route.
+        if (effect.type === "confirm") {
+            if (result?.status === "rejected") attempts.delete(target(binding));
+            else remember(binding, terminal(result) ? result : UNKNOWN);
+        }
+        if (!current(source)) return;
+        switch (effect.type) {
+            case "capability": return dispatch({ type: "capability", source, result, attempt: remembered(binding) });
+            case "status":
+                // Never replace known acknowledgement with an ambiguous or
+                // negative status, or clear a pending local confirmation.
+                if (terminal(result) && old?.status !== "submitting" &&
+                    (old?.status !== "acknowledged" && old?.status !== "prior-attempt") &&
+                    (!remembered(binding) || remembered(binding).status === "unknown")) {
+                    remember(binding, result);
+                }
+                return dispatch({ type: "status", source, result, attempt: remembered(binding) });
+            case "review": {
+                const candidate = result?.review;
+                let review = null;
+                if (candidate) {
+                    const marker = fingerprint(candidate.reviewID);
+                    if (!seenReviews.has(marker) && candidate.expiresAt > hooks.now()) {
+                        review = Object.freeze({ ...candidate });
+                        seenReviews.add(marker);
+                    }
+                }
+                return dispatch({ type: "reviewed", source, result, review, text: hooks.readDraft() });
+            }
+            case "confirm": return dispatch({ type: "confirmed", source, result: result?.status === "rejected" || terminal(result) ? result : null });
+        }
+    }
+    return {
+        view: () => view,
+        open: () => {
+            if (state !== CLOSED) return;
+            const binding = captureBinding(hooks.readBinding());
+            if (binding) return dispatch({ type: "open", binding });
+        },
+        close: () => dispatch({ type: "close" }),
+        dismissReview: () => {
+            if (state.phase !== "review") return;
+            return dispatch({ type: sameBinding(state.binding, hooks.readBinding()) ? "back" : "close" });
+        },
+        contextChanged: () => { if (state.binding) current(state); },
+        act: (rendered, type) => {
+            if (!["review", "confirm", "read", "back"].includes(type) ||
+                view !== rendered || !state.binding || !current(state)) return;
+            return dispatch({ type, source: state, text: hooks.readDraft(), now: hooks.now(), attempt: remembered(state.binding) });
+        },
+    };
+}
+
+module.exports = { createFirstSendController };

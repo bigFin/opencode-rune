@@ -1,0 +1,395 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { createFirstSendTransport, validDraft } = require("./first-send-api");
+const { registerFirstSendFixture } = require("./first-send-dialog");
+
+const BINDING = Object.freeze({
+    server: "fixture-A", directory: "/fixture/a & b/é", projectId: "fixture-project",
+    sessionId: "ses_fixture", adapterId: "recording", externalId: "  opaque/é  ",
+    stamp: "route-1", harnessLabel: "Recording harness",
+});
+const TEXT = "  Line one 👋\n\nLine two\t\u202e \n";
+const TYPES = {
+    capability: "capability", status: "status", prepare: "review", confirm: "confirm",
+};
+const ok = (json) => ({ ok: true, status: 200, json });
+const rejected = (reason) => ({
+    ok: false, status: 409, json: { _tag: "ExternalFirstSendRejectedError", message: "Ignore raw server diagnostics", reason },
+});
+const token = (i) => `12345678-1234-4234-8234-${String(i).padStart(12, "0")}`;
+const reviewReply = (i, expiresAt = 5000) => ok({ reviewID: token(i), expiresAt });
+const ack = () => ok({ status: "acknowledged", stopReason: "end_turn" });
+const done = (status) => ok({ status });
+const wait = () => {
+    let resolve;
+    const promise = new Promise((end) => { resolve = end; });
+    return { promise, resolve };
+};
+function signal() {
+    const callbacks = new Set();
+    return { Connect: (fn) => callbacks.add(fn), Fire: () => callbacks.forEach((fn) => fn()), Version: () => 0 };
+}
+function ui() {
+    const library = {};
+    for (const type of ["text", "button", "field", "dialogHeader", "col", "row"]) {
+        library[type] = (...args) => ({ type, args });
+    }
+    return library;
+}
+function nodes(node) {
+    if (!node) return [];
+    return [node, ...(Array.isArray(node.args[1]) ? node.args[1].flatMap(nodes) : [])];
+}
+function spyServer(record, handler) {
+    return {
+        EncodeUri: encodeURIComponent,
+        RequestAsync: async (method, path, body, options) => {
+            const operation = path.match(/\/first-send-([a-z]+)\?/)[1];
+            record.push({
+                operation, method, path, server: options.server, timeout: options.timeout,
+                shape: Object.keys(body).sort().join(","),
+                matches: body.sessionID === BINDING.sessionId && body.adapterID === BINDING.adapterId &&
+                    body.externalSessionID === BINDING.externalId,
+                draftMatches: body.text === TEXT,
+                tokenOrdinal: [1, 2, 3].find((i) => body.reviewID === token(i)),
+            });
+            return handler(operation, options);
+        },
+    };
+}
+function fixture(t, configure) {
+    t.mock.method(Date, "now", () => 1000);
+    const record = [];
+    const modal = new Map();
+    const responses = {};
+    const jobList = [];
+    const changed = signal();
+    const uiState = {
+        enabled: true, binding: BINDING, modal: null, text: "", nextReview: 1,
+    };
+    const Dialog = {
+        Open: (id) => { uiState.modal = id; },
+        Close: () => { uiState.modal = null; },
+        IsOpen: (id) => uiState.modal === id,
+        AnyOpen: () => uiState.modal != null,
+    };
+    const editor = {
+        Text: () => uiState.text,
+        Changed: signal(),
+        SetText: (text) => { uiState.text = text; },
+    };
+    const responseFor = {
+        capability: () => ok({ canSend: true }),
+        status: () => done("not-started"),
+        review: () => reviewReply(uiState.nextReview++),
+        confirm: ack,
+    };
+    const Server = spyServer(record, (op, options) => (responses[op] || responseFor[op])(options));
+    const ctx = {
+        CreateEditor: () => editor,
+        CreateSignal: signal,
+        GetService: (name) => ({ Dialog, Server })[name],
+        AddDialog: (spec) => modal.set(spec.id, spec),
+    };
+    const hooks = {
+        fixtureEnabled: () => uiState.enabled,
+        readBinding: () => uiState.binding,
+        bindingChanged: changed,
+    };
+    if (configure) configure(uiState, responses);
+    const oldTask = globalThis.task;
+    globalThis.task = { spawn: (fn) => { jobList.push(fn()); } };
+    t.after(() => { globalThis.task = oldTask; });
+    const entry = registerFirstSendFixture(ctx, hooks, ui());
+    return {
+        entry, record, modal, uiState, responses,
+        edit: (text) => { editor.SetText(text); editor.Changed.Fire(); },
+        scope: (value) => { uiState.binding = value; changed.Fire(); },
+        open: () => entry.openFromGuardedAction(),
+        stage: () => uiState.modal,
+        ops: () => record.map((row) => row.operation),
+        content: () => nodes(modal.get(uiState.modal)?.render()).filter((node) => node.type === "text")
+            .map((node) => node.args[0]).join("\n"),
+        props: (key) => nodes(modal.get(uiState.modal)?.render()).find((node) => node.args[0]?.key === key)?.args[0],
+        async press(key) {
+            const node = this.props(key);
+            assert.ok(node && !node.disabled, `Expected active ${key}`);
+            node.onPress();
+            await this.flush();
+        },
+        async flush() {
+            const jobs = jobList.splice(0);
+            await Promise.all(jobs);
+        },
+        escape() {
+            const spec = modal.get(uiState.modal);
+            Dialog.Close();
+            spec.onDismiss();
+        },
+    };
+}
+const asKey = (suffix) => `first-send-${suffix}`;
+
+test("the dedicated transport sends the four bare DTOs only to the explicit server", async () => {
+    const record = [];
+    const api = createFirstSendTransport(spyServer(record, (op) => ({
+        capability: ok({ canSend: true }), status: done("reserved"), review: reviewReply(1), confirm: ack(),
+    })[op]));
+    assert.deepEqual(await api.capability(BINDING), { canSend: true });
+    assert.deepEqual(await api.status(BINDING), { status: "reserved" });
+    const reviewed = await api.review(BINDING, TEXT);
+    assert.equal(reviewed.status, "reviewed");
+    assert.deepEqual(await api.confirm(BINDING, TEXT, reviewed.review), { status: "acknowledged", stopReason: "end_turn" });
+    assert.deepEqual(record.map((row) => row.operation), Object.values(TYPES));
+    assert.ok(record.every((row) => row.method === "POST" && row.server === "fixture-A" && row.matches &&
+        row.path === `/api/experimental/external-session/first-send-${row.operation}?directory=${encodeURIComponent(BINDING.directory)}`));
+    assert.deepEqual(record.map((row) => row.shape), [
+        "adapterID,externalSessionID,sessionID", "adapterID,externalSessionID,sessionID",
+        "adapterID,externalSessionID,sessionID,text", "adapterID,externalSessionID,reviewID,sessionID,text",
+    ]);
+    assert.ok(record[2].draftMatches && record[3].draftMatches && record[3].tokenOrdinal === 1);
+    for (const bad of [{ server: "" }, { server: " fixture-A " }, { directory: "relative" }, { stamp: "" }, { sessionId: null }]) {
+        assert.equal(await api.capability({ ...BINDING, ...bad }), null);
+    }
+    assert.equal(record.length, 4);
+});
+
+test("draft validation uses UTF-8 bytes and rejects malformed UTF-16", () => {
+    for (const text of [TEXT, "x".repeat(32768), "é".repeat(16384), "👋".repeat(8192)]) assert.ok(validDraft(text));
+    for (const text of [" \n\t", "é".repeat(16385), "👋".repeat(8193), "\udfff", "\ud800", "\ud800x"]) {
+        assert.equal(validDraft(text), false);
+    }
+});
+
+test("fixture opt-in and verified route are required; registering does not open or send", async (t) => {
+    const off = fixture(t, (config) => { config.enabled = false; });
+    assert.equal(off.entry, null);
+    assert.equal(off.modal.size, 0);
+    assert.deepEqual(off.ops(), []);
+});
+
+test("only an explicit action opens the dialog on the currently verified route", async (t) => {
+    const f = fixture(t, (config) => { config.binding = null; });
+    await f.open();
+    assert.equal(f.stage(), null);
+    assert.deepEqual(f.ops(), []);
+    f.scope(BINDING);
+    assert.deepEqual(f.ops(), []);
+    f.uiState.modal = "picker";
+    await f.open();
+    assert.deepEqual(f.ops(), []);
+    f.uiState.modal = null;
+    await f.open();
+    assert.deepEqual(f.ops(), ["capability", "status"]);
+});
+
+test("multiline review displays the exact target and text, defaults to Cancel and sends only the fresh frozen review", async (t) => {
+    const f = fixture(t);
+    await f.open();
+    assert.equal(f.props(asKey("editor")).multiline, true);
+    assert.equal(f.props(asKey("editor")).onSubmit, undefined);
+    assert.equal(f.props(asKey("prepare")).disabled, true);
+    f.edit(TEXT);
+    await f.press(asKey("prepare"));
+    assert.equal(f.stage(), "first-send-review");
+    assert.equal(f.props(asKey("cancel-review")).autofocus, true);
+    assert.notEqual(f.props(asKey("confirm")).autofocus, true);
+    assert.ok(f.content().includes('"  Line one 👋"\n""\n"Line two\\t\\u202e "\n""'));
+    for (const field of ["server", "directory", "projectId", "sessionId", "adapterId", "externalId"]) {
+        assert.ok(f.content().includes(JSON.stringify(BINDING[field])));
+    }
+    const staleSend = f.props(asKey("confirm")).onPress;
+    await f.press(asKey("cancel-review"));
+    assert.ok(f.uiState.text === TEXT);
+    await f.press(asKey("prepare"));
+    staleSend();
+    await f.flush();
+    assert.deepEqual(f.ops(), ["capability", "status", "review", "review"]);
+    const send = f.props(asKey("confirm")).onPress;
+    send();
+    send();
+    await f.flush();
+    assert.deepEqual(f.ops(), ["capability", "status", "review", "review", "confirm"]);
+    assert.ok(f.record.at(-1).draftMatches && f.record.at(-1).tokenOrdinal === 2);
+    assert.match(f.content(), /acknowledged.*does not certify task success/);
+    assert.equal(f.props(asKey("editor")), undefined);
+});
+
+test("Escape cancels a review, retains the draft, and invalidates its Send button and token", async (t) => {
+    const f = fixture(t);
+    await f.open();
+    f.edit(TEXT);
+    await f.press(asKey("prepare"));
+    const stale = f.props(asKey("confirm")).onPress;
+    f.escape();
+    assert.equal(f.stage(), "first-send");
+    assert.ok(f.uiState.text === TEXT);
+    f.responses.review = () => reviewReply(1);
+    await f.press(asKey("prepare"));
+    stale();
+    await f.flush();
+    assert.match(f.content(), /Could not prepare a valid review/);
+    assert.deepEqual(f.ops(), ["capability", "status", "review", "review"]);
+});
+
+test("expiry and text changes invalidate a confirmation without dispatch", async (t) => {
+    const f = fixture(t);
+    await f.open();
+    f.edit(TEXT);
+    await f.press(asKey("prepare"));
+    f.edit("changed draft");
+    await f.press(asKey("confirm"));
+    assert.match(f.content(), /draft changed/);
+    f.edit(TEXT);
+    await f.press(asKey("prepare"));
+    t.mock.method(Date, "now", () => 5000);
+    await f.press(asKey("confirm"));
+    assert.match(f.content(), /review expired/);
+    assert.deepEqual(f.ops(), ["capability", "status", "review", "review"]);
+});
+
+test("late review from one server cannot authorize the same IDs on another; generation change also invalidates", async (t) => {
+    const held = wait();
+    const f = fixture(t);
+    await f.open();
+    f.edit(TEXT);
+    f.responses.review = () => held.promise;
+    f.props(asKey("prepare")).onPress();
+    f.scope({ ...BINDING, server: "fixture-B", stamp: "route-2" });
+    held.resolve(reviewReply(1));
+    await f.flush();
+    assert.match(f.content(), /guarded session or connection changed/);
+    assert.ok(f.uiState.text === "");
+    await f.press(asKey("close"));
+    await f.open();
+    f.edit(TEXT);
+    f.responses.review = () => reviewReply(2);
+    await f.press(asKey("prepare"));
+    const stale = f.props(asKey("confirm")).onPress;
+    // Even if no signal arrived yet, action-time verification notices the new connection.
+    f.uiState.binding = { ...f.uiState.binding, stamp: "route-3" };
+    stale();
+    await f.flush();
+    assert.deepEqual(f.record.map((row) => row.server), [
+        "fixture-A", "fixture-A", "fixture-A", "fixture-B", "fixture-B", "fixture-B",
+    ]);
+    assert.equal(f.props(asKey("confirm")), undefined);
+});
+
+test("busy needs a separate status read and a fresh manual review", async (t) => {
+    const f = fixture(t);
+    f.responses.confirm = () => rejected("busy");
+    await f.open();
+    f.edit(TEXT);
+    await f.press(asKey("prepare"));
+    await f.press(asKey("confirm"));
+    assert.match(f.content(), /original harness.*No prompt was sent/);
+    assert.equal(f.props(asKey("prepare")), undefined);
+    f.responses.status = () => done("not-attempted");
+    await f.press(asKey("status"));
+    assert.ok(f.uiState.text === TEXT);
+    await f.press(asKey("prepare"));
+    f.responses.confirm = ack;
+    await f.press(asKey("confirm"));
+    assert.deepEqual(f.ops(), ["capability", "status", "review", "confirm", "status", "review", "confirm"]);
+    assert.deepEqual(f.record.filter((row) => row.operation === "confirm").map((row) => row.tokenOrdinal), [1, 2]);
+});
+
+test("a lost reply triggers only a separate status read, and negative or unavailable status cannot unlock it", async (t) => {
+    const f = fixture(t);
+    await f.open();
+    f.edit(TEXT);
+    f.responses.confirm = () => { throw new Error("synthetic connection loss"); };
+    await f.press(asKey("prepare"));
+    await f.press(asKey("confirm"));
+    assert.deepEqual(f.ops(), ["capability", "status", "review", "confirm", "status"]);
+    assert.match(f.content(), /may have received.*wasn’t resent/);
+    assert.equal(f.props(asKey("prepare")), undefined);
+    f.responses.status = () => ({ ok: false, status: 404, json: { message: "private echo" } });
+    await f.press(asKey("status"));
+    assert.match(f.content(), /Could not read.*may have received/s);
+    assert.doesNotMatch(f.content(), /private echo/);
+    f.responses.status = ack;
+    await f.press(asKey("status"));
+    assert.match(f.content(), /acknowledged.*does not certify task success/);
+    assert.equal(f.ops().filter((op) => op === "confirm").length, 1);
+});
+
+test("closing during Send leaves a target lock across wrapper recreation; stale results do not dispatch", async (t) => {
+    const held = wait();
+    const f = fixture(t);
+    await f.open();
+    f.edit(TEXT);
+    await f.press(asKey("prepare"));
+    f.responses.confirm = () => held.promise;
+    f.props(asKey("confirm")).onPress();
+    f.escape();
+    f.scope({ ...BINDING, sessionId: "ses_recreated", stamp: "route-2" });
+    await f.open();
+    assert.match(f.content(), /confirmation is still in progress/);
+    assert.equal(f.props(asKey("editor")), undefined);
+    held.resolve({ ok: false, status: 0 });
+    await f.flush();
+    assert.deepEqual(f.ops(), ["capability", "status", "review", "confirm", "capability", "status"]);
+    await f.press(asKey("status"));
+    assert.match(f.content(), /earlier wrapper.*outcome is unknown.*Do not resend/);
+    assert.equal(f.props(asKey("editor")), undefined);
+});
+
+test("prior-attempt, reserved, denied capability, and malformed capability never expose the draft editor", async (t) => {
+    const f = fixture(t);
+    f.responses.capability = () => ok({ canSend: false });
+    await f.open();
+    assert.equal(f.props(asKey("editor")), undefined);
+    await f.press(asKey("close"));
+    f.responses.capability = () => ok({ canSend: "yes" });
+    await f.open();
+    assert.equal(f.props(asKey("editor")), undefined);
+    assert.equal(f.ops().at(-1), "capability");
+    await f.press(asKey("close"));
+    f.responses.capability = () => ok({ canSend: true });
+    f.responses.status = () => done("reserved");
+    await f.open();
+    assert.match(f.content(), /first send is reserved/);
+    f.responses.status = () => ok({ status: "prior-attempt", outcome: "acknowledged" });
+    await f.press(asKey("status"));
+    f.responses.status = () => done("not-started");
+    await f.press(asKey("status"));
+    assert.match(f.content(), /acknowledged an earlier wrapper’s first send.*does not certify task success/);
+    assert.equal(f.props(asKey("editor")), undefined);
+    assert.ok(f.ops().every((op) => op === "capability" || op === "status"));
+});
+
+test("malformed review data and an untrusted confirmation response fail closed without echoing private text", async (t) => {
+    const f = fixture(t);
+    await f.open();
+    f.edit(TEXT);
+    f.responses.review = () => ok({ reviewID: token(1), expiresAt: 5000, text: "raw private echo" });
+    await f.press(asKey("prepare"));
+    assert.match(f.content(), /Could not prepare a valid review/);
+    f.responses.review = () => reviewReply(1);
+    await f.press(asKey("prepare"));
+    // An untyped 409 is not proof of a pre-dispatch refusal.
+    f.responses.confirm = () => ({ ok: false, status: 409, json: { reason: "busy", message: "raw private echo" } });
+    await f.press(asKey("confirm"));
+    assert.deepEqual(f.ops(), ["capability", "status", "review", "review", "confirm", "status"]);
+    assert.match(f.content(), /may have received.*wasn’t resent/);
+    assert.doesNotMatch(f.content(), /raw private echo/);
+});
+
+test("a typed unknown stays blocked and offers a manual status read, not another confirmation", async (t) => {
+    const f = fixture(t);
+    f.responses.confirm = () => done("unknown");
+    await f.open();
+    f.edit(TEXT);
+    await f.press(asKey("prepare"));
+    await f.press(asKey("confirm"));
+    assert.match(f.content(), /may have received.*wasn’t resent/);
+    assert.equal(f.props(asKey("confirm")), undefined);
+    assert.deepEqual(f.ops(), ["capability", "status", "review", "confirm"]);
+    f.responses.status = () => done("not-attempted");
+    await f.press(asKey("status"));
+    assert.match(f.content(), /may have received.*wasn’t resent/);
+    assert.equal(f.props(asKey("prepare")), undefined);
+    assert.deepEqual(f.ops(), ["capability", "status", "review", "confirm", "status"]);
+});
