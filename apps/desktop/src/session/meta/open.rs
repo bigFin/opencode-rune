@@ -76,6 +76,7 @@ impl App {
     pub(crate) fn open_now(&mut self, id: &str, tx: &mut Tx) {
         // What the session's screen draws from plugins is there in its first frame.
         if *self.route != Route::here(id.to_owned()) {
+            crate::plugin_host::services::external_restore::forget_first_send(self);
             crate::plugin_host::dormant::wake_for_route(self, id);
         }
         crate::telemetry::committed(id, false);

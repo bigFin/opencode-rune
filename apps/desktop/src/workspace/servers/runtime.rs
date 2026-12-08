@@ -469,6 +469,7 @@ pub fn switch(s: &mut App, key: &ServerKey) {
     if *key == s.checkout.slot.active || !s.live() {
         return;
     }
+    crate::plugin_host::services::external_restore::forget_first_send(s);
     snap::snap(s);
     peer::leave(s);
     swap_to(s, key, true);

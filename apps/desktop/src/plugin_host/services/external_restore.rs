@@ -44,6 +44,16 @@ struct FirstSendBinding {
     local: String,
     external: String,
     vm: u64,
+    nonce: String,
+    approved: bool,
+}
+
+/// The proof belongs to one actual navigation, not to a `Tracked` write. A
+/// mechanical reopen of the same visible route may rewrite that cell.
+pub(crate) fn forget_first_send(app: &mut App) {
+    if fixture_enabled() && app.kernel.slots.untracked(&FIRST_SEND).is_some() {
+        *app.kernel.slots.get_mut(&FIRST_SEND) = None;
+    }
 }
 
 fn fixture_enabled() -> bool {
@@ -78,7 +88,6 @@ impl FirstSendBinding {
                 && plugin.half.adopted_vm.get() == Some(self.vm))
             && server.connection_id() == scope.connection
             && access::connection_epoch(app, &scope.key) == scope.epoch
-            && Tracked::version(&app.route) == scope.route
             && matches!(&*app.route, crate::Route::Session { server, id } if server == &scope.key && id == &self.local)
             && app.project_at(&scope.directory).is_some_and(|p| p.id == scope.project && p.directory == scope.directory)
             && access::status(app) == ComposerAccess::ReadOnly
@@ -101,23 +110,26 @@ fn first_send_contract(doc: &serde_json::Value) -> bool {
 }
 
 fn qualify_first_send(
-    app: &App,
-    mut scope: Scope,
+    app: &mut App,
+    scope: Scope,
     local: String,
     external: String,
     server: Server,
     vm: u64,
+    nonce: String,
 ) {
-    scope.route = Tracked::version(&app.route);
     let binding = FirstSendBinding {
         scope,
         local,
         external,
         vm,
+        nonce,
+        approved: false,
     };
     if !binding.is_current(app) {
         return;
     }
+    *app.kernel.slots.get_mut(&FIRST_SEND) = Some(binding.clone());
     let deliver = app.deliverer();
     tasks::run(move || {
         if !server
@@ -142,24 +154,19 @@ fn qualify_first_send(
             if !approved {
                 return;
             }
-            if binding.is_current(app) {
-                *app.kernel.slots.get_mut(&FIRST_SEND) = Some(binding);
+            if binding.is_current(app)
+                && app
+                    .kernel
+                    .slots
+                    .untracked(&FIRST_SEND)
+                    .as_ref()
+                    .is_some_and(|slot| slot.nonce == binding.nonce)
+            {
+                if let Some(slot) = app.kernel.slots.get_mut(&FIRST_SEND) {
+                    slot.approved = true;
+                }
                 tx.instant();
                 eprintln!("first-send fixture: exact binding ready");
-            } else {
-                eprintln!(
-                    "first-send fixture: approval stale (route={}, reconnect={}, vm={}, project={}, guard={})",
-                    Tracked::version(&app.route) == binding.scope.route,
-                    access::connection_epoch(app, &binding.scope.key) == binding.scope.epoch,
-                    app.plugins
-                        .running()
-                        .any(|(_, plugin)| plugin.half.is_builtin(PLUGIN)
-                            && plugin.half.adopted_vm.get() == Some(binding.vm)),
-                    app.project_at(&binding.scope.directory)
-                        .is_some_and(|p| p.id == binding.scope.project
-                            && p.directory == binding.scope.directory),
-                    access::status(app) == ComposerAccess::ReadOnly
-                );
             }
         }));
     });
@@ -173,7 +180,7 @@ fn first_send_binding(app: &App) -> Option<&FirstSendBinding> {
         .slots
         .get(&FIRST_SEND)
         .as_ref()
-        .filter(|binding| binding.is_current(app))
+        .filter(|binding| binding.approved && binding.is_current(app))
 }
 
 pub(crate) fn offers_first_send(app: &App) -> bool {
@@ -324,7 +331,7 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
                 r.str("sessionId", &binding.local);
                 r.str("adapterId", FIRST_SEND_ADAPTER);
                 r.str("externalId", &binding.external);
-                r.str("stamp", &binding.scope.stamp());
+                r.str("stamp", &binding.nonce);
             }))
         })
     });
@@ -418,8 +425,11 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
                 });
                 deliver(Box::new(move |app, tx| {
                     let committed = commit(app, tx, &scope, &nonce, &id, verified);
-                    if committed && let Some(external) = external {
-                        qualify_first_send(app, scope, id, external, server, vm);
+                    if committed {
+                        forget_first_send(app);
+                        if let Some(external) = external {
+                            qualify_first_send(app, scope, id, external, server, vm, nonce);
+                        }
                     }
                     done.complete(Data::Bool(committed));
                 }));
