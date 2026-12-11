@@ -12,7 +12,19 @@ function quote(value) {
         (char) => "\\u" + ("0000" + char.charCodeAt(0).toString(16)).slice(-4));
 }
 
-function receiptText(receipt, statusOnly) {
+function receiptText(receipt, statusOnly, v2) {
+    if (v2) {
+        switch (receipt?.status) {
+            case "reserved": return "An external send is reserved. Read status again before reviewing a draft.";
+            case "not-started": return "No external send attempt is recorded for this binding.";
+            case "not-attempted": return "The send slot was released without an attempt." + (receipt.priorTurn ?
+                ` The previous acknowledged turn was Turn ${receipt.priorTurn}${receipt.priorStopReason ? ` (${receipt.priorStopReason})` : ""}.` : "");
+            case "acknowledged": return `The harness acknowledged Turn ${receipt.turn} (${receipt.stopReason}). This does not certify task success.`;
+            case "prior-attempt": return receipt.outcome === "acknowledged" ?
+                "The harness acknowledged an earlier wrapper’s external send. This does not certify task success. Do not resend." :
+                "An earlier wrapper may have attempted an external send. Its outcome is unknown. Do not resend.";
+        }
+    }
     switch (receipt?.status) {
         case "submitting": return "A confirmation is still in progress. Do not send again.";
         case "reserved": return statusOnly ? "The first send is reserved. Read status again to check for a receipt." :
@@ -33,6 +45,7 @@ function render(ui, view, editor, act, close) {
     const { phase, binding } = view;
     const review = phase === "review";
     const statusOnly = binding?.canSend === false;
+    const v2 = binding?.protocolVersion === 2;
     const body = [];
     const actions = [
         ui.button({
@@ -58,24 +71,36 @@ function render(ui, view, editor, act, close) {
             `OpenCode session ID: ${quote(binding.sessionId)}`,
         ].join("\n"), { dir: "ltr", color: "text-muted" }));
     }
+    if (view.turn !== undefined) body.push(text(`Turn ${view.turn}`));
     status(view.message);
-    status(receiptText(view.receipt, statusOnly));
+    status(receiptText(view.receipt, statusOnly, v2));
+    if (v2 && view.receipt?.status === "acknowledged" && view.receipt.replyText !== undefined) {
+        body.push(text(`Reply from ${binding.adapterId} (not saved by OpenCode)`));
+        // UI text, not markdown, markup, or a clickable link.
+        body.push(text(view.receipt.replyText, { key: "first-send-reply" }));
+    }
+    if (v2 && view.receipt?.status === "acknowledged" && view.receipt.replyTruncated) status("The reply was truncated.");
     switch (phase) {
-        case "checking": status("Checking whether the selected server offers first send…"); break;
-        case "reading": status("Reading first-send status. No prompt is sent by this check."); break;
+        case "checking": status(v2 ? "Checking whether the selected server offers external send…" : "Checking whether the selected server offers first send…"); break;
+        case "reading": status(v2 ? "Reading external send status. No prompt is sent by this check." : "Reading first-send status. No prompt is sent by this check."); break;
         case "preparing": status("Preparing the review. No prompt is sent by this check."); break;
-        case "sending": status("Waiting for a first-send acknowledgement. Closing this dialog does not stop the attempt."); break;
+        case "sending": status(`Waiting for ${v2 ? "an external send" : "a first-send"} acknowledgement. Closing this dialog does not stop the attempt.`); break;
         case "locked":
+        case "acknowledged":
             actions.push(ui.button({
-                key: "first-send-status", text: "Read first-send status", variant: "contrast",
+                key: "first-send-status", text: v2 ? "Read send status" : "Read first-send status", variant: "contrast",
                 onPress: () => act("read"),
+            }));
+            if (view.composeNext) actions.push(ui.button({
+                key: "first-send-compose-next", text: "Compose next message", variant: "contrast",
+                onPress: () => act("composeNext"),
             }));
             break;
         case "edit":
             // Rune's native multiline field inserts a newline on Enter. No
             // onSubmit/Submitted handler: Mod+Enter cannot review or send either.
             body.push(ui.field({
-                key: "first-send-editor", label: "First external message", w: "full",
+                key: "first-send-editor", label: v2 ? "External message" : "First external message", w: "full",
                 editor, multiline: true, h: 160,
             }));
             status("Text only. Enter inserts a newline. Choose Review draft before you can send.");
@@ -98,7 +123,8 @@ function render(ui, view, editor, act, close) {
             break;
     }
     return ui.col({ w: "full", h: "full" }, [
-        ui.dialogHeader({ title: statusOnly ? STATUS_TITLE : review ? REVIEW_TITLE : EDIT_TITLE, closeLabel: review ? "Cancel review" : "Close" }),
+        ui.dialogHeader({ title: v2 ? (statusOnly ? "External send status" : review ? "Review external message" : "External message") :
+            (statusOnly ? STATUS_TITLE : review ? REVIEW_TITLE : EDIT_TITLE), closeLabel: review ? "Cancel review" : "Close" }),
         ui.col({ w: "full", grow: 1, shrink: true, minH: 0, px: 16, pb: 16, gap: 12, scrollY: true }, body),
         ui.row({ w: "full", px: 16, pb: 16, gap: 8, justify: "end", wrap: true }, actions),
     ]);

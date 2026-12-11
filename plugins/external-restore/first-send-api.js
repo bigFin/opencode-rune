@@ -8,6 +8,7 @@ const REJECTIONS = {
 const UUID = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/i;
 const BINDING_FIELDS = ["server", "directory", "projectId", "sessionId", "adapterId", "externalId", "stamp",
     "canSend", "policyId", "policyRevision", "policyDisclosure"];
+const PROTOCOL_FIELDS = ["protocolVersion", "nextTurn", "multiTurn"];
 
 function present(value, max = Infinity) {
     return typeof value === "string" && value.length <= max && value.trim() !== "";
@@ -21,6 +22,8 @@ function validBinding(value) {
         typeof value.sessionId === "string" && /^ses_[A-Za-z0-9_-]{1,252}$/.test(value.sessionId) &&
         typeof value.adapterId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value.adapterId) &&
         present(value.externalId, 4096) && value.sessionId !== value.externalId &&
+        (value.protocolVersion === undefined || value.protocolVersion === 1 || (value.protocolVersion === 2 &&
+            (value.canSend === true ? validTurn(value.nextTurn) && typeof value.multiTurn === "boolean" : value.canSend === false))) &&
         (value.canSend === false ? value.policyId === undefined && value.policyRevision === undefined &&
             value.policyDisclosure === undefined : canSend(value) && validPolicy(bindingPolicy(value)));
 }
@@ -33,6 +36,9 @@ function captureBinding(value) {
     if (!validBinding(value)) return null;
     const captured = {};
     for (const field of BINDING_FIELDS) captured[field] = value[field];
+    for (const field of PROTOCOL_FIELDS) {
+        if (value[field] !== undefined) captured[field] = value[field];
+    }
     if (present(value.harnessLabel, 80) && !/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/.test(value.harnessLabel)) {
         captured.harnessLabel = value.harnessLabel;
     }
@@ -40,12 +46,17 @@ function captureBinding(value) {
 }
 
 function sameBinding(left, right) {
-    return left != null && right != null && BINDING_FIELDS.every((key) => left[key] === right[key]);
+    return left != null && right != null && BINDING_FIELDS.every((key) => left[key] === right[key]) &&
+        PROTOCOL_FIELDS.every((key) => left[key] === right[key]);
 }
 
 // Count UTF-8 bytes and reject lone surrogates without a Node or browser global.
 function validDraft(text) {
-    if (!present(text, 32768)) return false;
+    return present(text, 32768) && boundedText(text);
+}
+
+function boundedText(text) {
+    if (typeof text !== "string" || text.length > 32768) return false;
     let bytes = 0;
     for (let i = 0; i < text.length; i += 1) {
         const unit = text.charCodeAt(i);
@@ -63,8 +74,21 @@ function validDraft(text) {
 }
 
 function exactly(value, keys) {
+    return hasShape(value, keys, []);
+}
+
+function hasShape(value, keys, optional) {
     return value != null && typeof value === "object" && !Array.isArray(value) &&
-        Object.keys(value).length === keys.length && keys.every((key) => Object.prototype.hasOwnProperty.call(value, key));
+        keys.every((key) => Object.prototype.hasOwnProperty.call(value, key)) &&
+        Object.keys(value).every((key) => keys.includes(key) || optional.includes(key));
+}
+
+function optional(value, key, validate) {
+    return !Object.prototype.hasOwnProperty.call(value, key) || validate(value[key]);
+}
+
+function validTurn(value) {
+    return Number.isSafeInteger(value) && value >= 1;
 }
 
 function bindingPolicy(binding) {
@@ -87,10 +111,47 @@ function policySnapshot(policy) {
     return Object.freeze({ id: policy.id, revision: policy.revision, disclosure: policy.disclosure });
 }
 
-function validReview(value) {
-    return exactly(value, ["reviewID", "expiresAt", "policy"]) && typeof value.reviewID === "string" &&
-        value.reviewID.length === 36 && UUID.test(value.reviewID) && Number.isSafeInteger(value.expiresAt) &&
-        validPolicy(value.policy);
+function validReview(value, v2) {
+    const keys = ["reviewID", "expiresAt", "policy"];
+    if (v2) keys.push("attemptID", "turn");
+    return exactly(value, keys) && Number.isSafeInteger(value.expiresAt) && validPolicy(value.policy) &&
+        (v2 ? present(value.reviewID) && present(value.attemptID) && validTurn(value.turn) :
+            typeof value.reviewID === "string" && value.reviewID.length === 36 && UUID.test(value.reviewID));
+}
+
+function validReply(text) {
+    return boundedText(text) && !/[\p{Cc}\p{Cf}]/u.test(text.replace(/[\n\t]/g, ""));
+}
+
+function receiptV2(value, statusRead) {
+    if (statusRead && exactly(value, ["status"]) && value.status === "not-started") return { status: "not-started" };
+    if (!validTurn(value?.turn)) return null;
+    const { status, turn, attemptID } = value;
+    const keys = ["status", "turn"];
+    if (!statusRead) keys.push("attemptID");
+    if (!optional(value, "attemptID", present)) return null;
+    const attempt = statusRead ? ["attemptID"] : [];
+    switch (status) {
+        case "unknown":
+            return hasShape(value, keys, attempt) ? { ...value } : null;
+        case "acknowledged": {
+            const extras = statusRead ? attempt : ["replyText", "replyTruncated"];
+            return hasShape(value, [...keys, "stopReason", "multiTurn"], extras) && STOP_REASONS.includes(value.stopReason) &&
+                typeof value.multiTurn === "boolean" && optional(value, "replyText", validReply) &&
+                optional(value, "replyTruncated", (truncated) => typeof truncated === "boolean") ? { ...value } : null;
+        }
+        case "reserved":
+        case "not-attempted":
+            if (!statusRead) return null;
+            if (status === "reserved") keys.push("attemptID");
+            return hasShape(value, keys, ["priorTurn", "priorStopReason", "priorAttemptID"]) &&
+                optional(value, "priorTurn", validTurn) && optional(value, "priorStopReason", (reason) => STOP_REASONS.includes(reason)) &&
+                optional(value, "priorAttemptID", present) ? { ...value } : null;
+        case "prior-attempt":
+            return statusRead && exactly(value, [...keys, "outcome"]) && ["unknown", "acknowledged"].includes(value.outcome) ?
+                { status, turn, outcome: value.outcome } : null;
+        default: return null;
+    }
 }
 
 function receipt(value, statusRead) {
@@ -116,14 +177,16 @@ function createFirstSendTransport(server) {
         if (!validBinding(binding)) return null;
         const body = { sessionID: binding.sessionId, adapterID: binding.adapterId, externalSessionID: binding.externalId, ...extra };
         try {
-            const path = `${ROOT}/first-send-${segment}?directory=${server.EncodeUri(binding.directory)}`;
+            const v2 = binding.protocolVersion === 2;
+            const path = `${ROOT}/${v2 ? "send" : "first-send"}-${segment}?directory=${server.EncodeUri(binding.directory)}`;
             // RequestAsync resolves this explicit live server and uses the no-redirect
             // HTTP agent. Do not fall back to a default server or retry a write.
             const reply = await server.RequestAsync("POST", path, body, { server: binding.server, timeout });
             const value = reply?.json;
             if (reply?.ok === true && reply.status === 200) return decode(value);
             if (REJECTIONS[segment] && reply?.ok === false && reply.status === 409 &&
-                exactly(value, ["_tag", "reason", "message"]) && value._tag === "ExternalFirstSendRejectedError" &&
+                exactly(value, ["_tag", "reason", "message"]) && (value._tag === "ExternalFirstSendRejectedError" ||
+                    (v2 && value._tag === "ExternalSendRejectedError")) &&
                 typeof value.message === "string" && REJECTIONS[segment].includes(value.reason)) {
                 return { status: "rejected", reason: value.reason };
             }
@@ -135,21 +198,36 @@ function createFirstSendTransport(server) {
     return {
         capability: (binding) => request("capability", binding, {}, 15, (value) => {
             if (exactly(value, ["canSend"]) && value.canSend === false) return { canSend: false };
+            if (binding.protocolVersion === 2) {
+                return exactly(value, ["canSend", "nextTurn", "multiTurn", "policy"]) && value.canSend === true &&
+                    validTurn(value.nextTurn) && typeof value.multiTurn === "boolean" && validPolicy(value.policy) ?
+                    { canSend: true, nextTurn: value.nextTurn, multiTurn: value.multiTurn, policy: policySnapshot(value.policy) } : null;
+            }
             if (exactly(value, ["canSend", "policy"]) && value.canSend === true && validPolicy(value.policy)) {
                 return { canSend: true, policy: policySnapshot(value.policy) };
             }
             return null;
         }),
-        status: (binding) => request("status", binding, {}, 15, (value) => receipt(value, true)),
-        review: (binding, text) => canSend(binding) && validDraft(text) ? request("review", binding, { text }, 15, (value) =>
-            validReview(value) ? { status: "reviewed", review: Object.freeze({
-                reviewID: value.reviewID, expiresAt: value.expiresAt, policy: policySnapshot(value.policy),
-            }) } : null) : null,
-        confirm: (binding, text, review) => canSend(binding) && validDraft(text) && validBinding(binding) && validReview(review) &&
-            samePolicy(review.policy, bindingPolicy(binding)) ?
-            request("confirm", binding, { text, reviewID: review.reviewID,
+        status: (binding) => request("status", binding, {}, 15, (value) =>
+            binding.protocolVersion === 2 ? receiptV2(value, true) : receipt(value, true)),
+        review: (binding, text) => canSend(binding) && validDraft(text) ? request("review", binding, { text }, 15, (value) => {
+            const v2 = binding.protocolVersion === 2;
+            if (!validReview(value, v2)) return null;
+            return { status: "reviewed", review: Object.freeze({ reviewID: value.reviewID,
+                expiresAt: value.expiresAt, policy: policySnapshot(value.policy),
+                ...(v2 ? { attemptID: value.attemptID, turn: value.turn } : {}),
+            }) };
+        }) : null,
+        confirm: (binding, text, review) => {
+            if (!canSend(binding) || !validDraft(text) || !validBinding(binding)) return null;
+            const v2 = binding.protocolVersion === 2;
+            if (!validReview(review, v2) || !samePolicy(review.policy, bindingPolicy(binding)) ||
+                (v2 && binding.nextTurn !== review.turn)) return null;
+            const fields = v2 ? { attemptID: review.attemptID, turn: review.turn } : {};
+            return request("confirm", binding, { text, reviewID: review.reviewID, ...fields,
                 policy: { id: review.policy.id, revision: review.policy.revision },
-            }, 600, (value) => receipt(value, false)) : null,
+            }, 600, (value) => v2 ? receiptV2(value, false) : receipt(value, false));
+        },
     };
 }
 

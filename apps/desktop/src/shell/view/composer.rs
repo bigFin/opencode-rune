@@ -112,7 +112,8 @@ fn protected_composer(s: &App, p: &Pal, access: ComposerAccess) -> El {
         status
     };
     use crate::plugin_host::services::external_restore;
-    let first_send = (access == ComposerAccess::ReadOnly)
+    // This action opens a guarded review/status dialog. It never enables the composer.
+    let external_send = (access == ComposerAccess::ReadOnly)
         .then(|| external_restore::first_send_label(s))
         .flatten()
         .map(|label| {
@@ -123,7 +124,7 @@ fn protected_composer(s: &App, p: &Pal, access: ComposerAccess) -> El {
     row().key("protected-composer").w_full().center().gap(12.0).padding(16.0)
         .child(status)
         .children(retry)
-        .children(first_send)
+        .children(external_send)
 }
 
 /// The composer. A timeline image dragged onto it attaches, as a file from Finder does; the page

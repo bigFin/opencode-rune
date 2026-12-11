@@ -54,7 +54,7 @@ function spyServer(record, handler) {
     return {
         EncodeUri: encodeURIComponent,
         RequestAsync: async (method, path, body, options) => {
-            const operation = path.match(/\/first-send-([a-z]+)\?/)[1];
+            const operation = path.match(/\/(?:first-)?send-([a-z]+)\?/)[1];
             record.push({
                 operation, method, path, server: options.server, timeout: options.timeout,
                 shape: Object.keys(body).sort().join(","), destination: body.adapterID === "codex-acp" ?
@@ -64,8 +64,9 @@ function spyServer(record, handler) {
                 draftMatches: body.text === TEXT,
                 tokenOrdinal: [1, 2, 3].find((i) => body.reviewID === token(i)),
                 policy: body.policy,
+                turn: body.turn, attemptID: body.attemptID,
             });
-            return handler(operation, options);
+            return handler(operation, options, body);
         },
     };
 }
@@ -592,4 +593,341 @@ test("policy refusals do not resend or let a status read revive the old review",
         assert.equal(f.props(asKey("prepare")), undefined);
         await f.press(asKey("close"));
     }
+});
+
+const V2 = Object.freeze({ ...CODEX, protocolVersion: 2, nextTurn: 1, multiTurn: true });
+const V2_STATUS = Object.freeze({ ...CODEX_STATUS, protocolVersion: 2, multiTurn: false });
+const v2Cap = (nextTurn, policy = POLICY) => ok({ canSend: true, nextTurn, multiTurn: true, policy });
+const v2Review = (i, turn = i) => ok({ ...reviewReply(i).json, turn, attemptID: `attempt-${i}` });
+const v2Ack = (turn, extras = {}) => ok({ ...ack().json, turn, attemptID: `attempt-${turn}`, multiTurn: true, ...extras });
+const nextSlot = () => ok({ status: "not-attempted", turn: 2, priorTurn: 1, priorAttemptID: "attempt-1", priorStopReason: "end_turn" });
+const REPLY = "<a href='https://example.test'>literal</a>\n\t**not markdown** 👋";
+
+function twoTurnFixture(t) {
+    const f = fixture(t, (config, responses) => {
+        config.binding = V2;
+        responses.capability = () => v2Cap(1);
+        responses.review = () => v2Review(1);
+        responses.confirm = () => v2Ack(1, { replyText: REPLY, replyTruncated: true });
+    }, true);
+    async function sendFirst() {
+        await f.open();
+        assert.match(f.content(), /Turn 1/);
+        f.edit(TEXT);
+        await f.press(asKey("prepare"));
+        assert.match(f.content(), /Turn 1/);
+        const staleSend = f.props(asKey("confirm")).onPress;
+        await f.press(asKey("confirm"));
+        f.responses.capability = () => v2Cap(2);
+        f.responses.status = nextSlot;
+        f.responses.review = () => v2Review(2);
+        f.responses.confirm = () => v2Ack(2, { multiTurn: false });
+        return staleSend;
+    }
+    return { ...f, sendFirst };
+}
+
+test("v2 acknowledges Turn 1 with a bounded plain-text reply, then explicitly reviews and sends Turn 2", async (t) => {
+    const f = twoTurnFixture(t);
+    const staleSend = await f.sendFirst();
+    assert.match(f.content(), /Reply from codex-acp \(not saved by OpenCode\)/);
+    assert.ok(f.content().includes(REPLY));
+    assert.match(f.content(), /reply was truncated/);
+    assert.equal(f.props(asKey("compose-next")).text, "Compose next message");
+    assert.equal(f.props(asKey("status")).text, "Read send status");
+    assert.equal(f.props(asKey("close")).text, "Close");
+    const held = wait();
+    f.responses.capability = () => held.promise;
+    const next = f.press(asKey("compose-next"));
+    assert.equal(f.uiState.text, "");
+    assert.ok(!f.content().includes(REPLY));
+    assert.equal(f.props(asKey("editor")), undefined);
+    held.resolve(v2Cap(2));
+    await next;
+    assert.match(f.content(), /Turn 2/);
+    assert.equal(f.props(asKey("editor")).multiline, true);
+    assert.equal(f.props(asKey("editor")).onSubmit, undefined);
+    assert.equal(f.props(asKey("prepare")).disabled, true);
+    f.edit("Second\nmessage");
+    await f.press(asKey("prepare"));
+    assert.equal(f.props(asKey("cancel-review")).autofocus, true);
+    staleSend();
+    await f.flush();
+    assert.equal(f.ops().filter((op) => op === "confirm").length, 1);
+    await f.press(asKey("confirm"));
+    assert.match(f.content(), /acknowledged Turn 2/);
+    assert.doesNotMatch(f.content(), /Reply from|truncated/);
+    assert.equal(f.props(asKey("compose-next")), undefined);
+    assert.deepEqual(f.ops(), ["capability", "status", "review", "confirm", "capability", "status", "review", "confirm"]);
+    assert.ok(f.record.every((row) => row.path === `/api/experimental/external-session/send-${row.operation}?directory=${encodeURIComponent(V2.directory)}` &&
+        row.method === "POST" && row.server === V2.server && row.destination[0] === V2.sessionId));
+    const confirms = f.record.filter((row) => row.operation === "confirm");
+    assert.deepEqual(confirms.map(({ turn, attemptID, tokenOrdinal }) => [turn, attemptID, tokenOrdinal]), [[1, "attempt-1", 1], [2, "attempt-2", 2]]);
+    assert.ok(confirms.every((row) => row.shape === "adapterID,attemptID,externalSessionID,policy,reviewID,sessionID,text,turn" &&
+        row.policy.id === POLICY.id && row.policy.revision === POLICY.revision));
+});
+
+test("v2 drops reply and draft on close and route change, and never replays reply from status", async (t) => {
+    const f = twoTurnFixture(t);
+    await f.sendFirst();
+    await f.press(asKey("close"));
+    assert.equal(f.uiState.text, "");
+    f.responses.status = () => v2Ack(1);
+    await f.open();
+    assert.match(f.content(), /acknowledged Turn 1/);
+    assert.doesNotMatch(f.content(), /not saved by OpenCode|truncated/);
+    await f.press(asKey("compose-next"));
+    f.edit("Second draft");
+    await f.press(asKey("prepare"));
+    f.responses.confirm = () => v2Ack(2, { replyText: REPLY });
+    await f.press(asKey("confirm"));
+    assert.ok(f.content().includes(REPLY));
+    f.scope({ ...V2, stamp: "new-route" });
+    assert.match(f.content(), /guarded session or connection changed/);
+    assert.ok(!f.content().includes(REPLY));
+    assert.equal(f.uiState.text, "");
+    assert.equal(f.props(asKey("compose-next")), undefined);
+});
+
+test("v2 lost Turn 2 confirm recovers only by exact attempt and turn, and cannot replay a reply", async (t) => {
+    const f = twoTurnFixture(t);
+    await f.sendFirst();
+    await f.press(asKey("compose-next"));
+    f.edit("Ambiguous second draft");
+    await f.press(asKey("prepare"));
+    // Even a syntactically valid confirm response with the wrong identity
+    // cannot attribute delivery to this draft.
+    f.responses.confirm = () => v2Ack(2, { attemptID: "foreign", replyText: REPLY });
+    f.responses.status = () => v2Ack(1);
+    await f.press(asKey("confirm"));
+    assert.deepEqual(f.ops().slice(-2), ["confirm", "status"]);
+    for (const receipt of [
+        v2Ack(1, { attemptID: "attempt-2" }), v2Ack(2, { attemptID: "foreign" }),
+        ok({ ...ack().json, turn: 2, multiTurn: true }), v2Ack(3, { attemptID: "attempt-2" }),
+        ok({ status: "reserved", turn: 2, attemptID: "attempt-2" }),
+        ok({ status: "unknown", turn: 2, attemptID: "attempt-2" }),
+        ok({ status: "prior-attempt", outcome: "acknowledged", turn: 2 }), nextSlot(),
+        { ok: false, status: 503 },
+    ]) {
+        assert.match(f.content(), /Turn 2[\s\S]*may have received.*wasn’t resent/);
+        assert.doesNotMatch(f.content(), /acknowledged Turn|Reply from/);
+        for (const key of ["compose-next", "prepare", "confirm"]) assert.equal(f.props(asKey(key)), undefined);
+        f.responses.status = () => receipt;
+        await f.press(asKey("status"));
+    }
+    assert.match(f.content(), /Could not read.*may have received/s);
+    f.responses.status = () => v2Ack(2);
+    await f.press(asKey("status"));
+    assert.match(f.content(), /Reply text wasn’t captured over the dropped connection/);
+    assert.match(f.content(), /acknowledged Turn 2 \(end_turn\)/);
+    assert.doesNotMatch(f.content(), /not saved by OpenCode|wasn’t resent/);
+    assert.equal(f.props(asKey("compose-next")).text, "Compose next message");
+    assert.equal(f.ops().filter((op) => op === "confirm").length, 2);
+});
+
+test("v2 a dropped confirm can recover immediately; route reopen as StatusOnly can only read", async (t) => {
+    const f = twoTurnFixture(t);
+    await f.sendFirst();
+    await f.press(asKey("compose-next"));
+    f.edit(TEXT);
+    await f.press(asKey("prepare"));
+    f.responses.confirm = () => { throw new Error("dropped connection"); };
+    f.responses.status = () => v2Ack(2, { multiTurn: false });
+    await f.press(asKey("confirm"));
+    assert.match(f.content(), /Reply text wasn’t captured.*acknowledged Turn 2/s);
+    await f.press(asKey("close"));
+    f.scope(V2_STATUS);
+    await f.open();
+    assert.match(f.content(), /acknowledged Turn 2/);
+    assert.equal(f.props(asKey("compose-next")), undefined);
+    assert.equal(f.props(asKey("editor")), undefined);
+    assert.deepEqual(f.ops().slice(-3), ["confirm", "status", "status"]);
+});
+
+test("v2 preserves a local unknown attempt across a status-only reopen, including a prior acknowledgement", async (t) => {
+    const f = twoTurnFixture(t);
+    await f.sendFirst();
+    await f.press(asKey("compose-next"));
+    f.edit(TEXT);
+    await f.press(asKey("prepare"));
+    f.responses.confirm = () => ok({ status: "unknown", attemptID: "attempt-2", turn: 2 });
+    await f.press(asKey("confirm"));
+    assert.equal(f.ops().at(-1), "confirm");
+    await f.press(asKey("close"));
+    f.scope(V2_STATUS);
+    f.responses.status = () => v2Ack(1);
+    await f.open();
+    assert.match(f.content(), /Turn 2[\s\S]*wasn’t resent/);
+    assert.doesNotMatch(f.content(), /acknowledged Turn 1/);
+    f.responses.status = () => v2Ack(2);
+    await f.press(asKey("status"));
+    assert.match(f.content(), /acknowledged Turn 2/);
+    assert.equal(f.props(asKey("compose-next")), undefined);
+});
+
+test("v2 closing during confirmation clears the draft and does not display or replay a late reply", async (t) => {
+    const f = twoTurnFixture(t);
+    await f.sendFirst();
+    await f.press(asKey("compose-next"));
+    f.edit(TEXT);
+    await f.press(asKey("prepare"));
+    const held = wait();
+    f.responses.confirm = () => held.promise;
+    f.props(asKey("confirm")).onPress();
+    f.escape();
+    assert.equal(f.uiState.text, "");
+    f.scope(V2_STATUS);
+    f.responses.status = () => v2Ack(2);
+    await f.open();
+    assert.match(f.content(), /confirmation is still in progress/);
+    assert.equal(f.props(asKey("compose-next")), undefined);
+    const before = f.ops().length;
+    held.resolve(v2Ack(2, { replyText: REPLY }));
+    await f.flush();
+    assert.equal(f.ops().length, before);
+    await f.press(asKey("status"));
+    assert.match(f.content(), /acknowledged Turn 2/);
+    assert.ok(!f.content().includes(REPLY));
+    assert.equal(f.props(asKey("compose-next")), undefined);
+});
+
+test("a newly opened v2 StatusOnly binding reads unknown and acknowledged without any write or next action", async (t) => {
+    const f = fixture(t, (config, responses) => {
+        config.binding = V2_STATUS;
+        responses.status = () => ok({ status: "unknown", turn: 2 });
+    }, true);
+    await f.open();
+    assert.match(f.content(), /Turn 2[\s\S]*wasn’t resent/);
+    f.responses.status = () => v2Ack(2);
+    await f.press(asKey("status"));
+    assert.match(f.content(), /acknowledged Turn 2/);
+    for (const key of ["compose-next", "editor", "prepare", "confirm"]) assert.equal(f.props(asKey(key)), undefined);
+    f.responses.status = nextSlot;
+    await f.press(asKey("status"));
+    assert.match(f.content(), /previous acknowledged turn was Turn 1 \(end_turn\)/);
+    assert.deepEqual(f.ops(), ["status", "status", "status"]);
+});
+
+test("v2 refuses a stale Turn 1 review at Turn 2 and takes a fresh review after definite rejection", async (t) => {
+    const f = twoTurnFixture(t);
+    await f.sendFirst();
+    await f.press(asKey("compose-next"));
+    f.edit(TEXT);
+    for (const wrong of [v2Review(1), v2Review(3, 1)]) {
+        f.responses.review = () => wrong;
+        await f.press(asKey("prepare"));
+        assert.match(f.content(), /review was for a different turn.*No prompt was sent/);
+        assert.equal(f.props(asKey("confirm")), undefined);
+    }
+    f.responses.review = () => v2Review(2);
+    f.responses.confirm = () => ({ ...rejected("busy"), json: { ...rejected("busy").json, _tag: "ExternalSendRejectedError" } });
+    await f.press(asKey("prepare"));
+    await f.press(asKey("confirm"));
+    assert.match(f.content(), /No prompt was sent/);
+    assert.equal(f.props(asKey("prepare")), undefined);
+    await f.press(asKey("status"));
+    assert.equal(f.uiState.text, TEXT);
+    await f.press(asKey("prepare"));
+    assert.equal(f.props(asKey("confirm")), undefined); // old token still spent
+    f.responses.review = () => v2Review(4, 2);
+    f.responses.confirm = () => v2Ack(2, { attemptID: "attempt-4", multiTurn: false });
+    await f.press(asKey("prepare"));
+    await f.press(asKey("confirm"));
+    assert.match(f.content(), /acknowledged Turn 2/);
+    assert.deepEqual(f.record.filter((row) => row.operation === "confirm").map((row) => row.attemptID),
+        ["attempt-1", "attempt-2", "attempt-4"]);
+});
+
+test("v2 fresh capability blocks the next turn on policy change, denial, or a skipped turn", async (t) => {
+    for (const [capability, message] of [
+        [v2Cap(2, { ...POLICY, revision: "b".repeat(64) }), /policy changed/],
+        [ok({ canSend: false }), /unavailable/], [v2Cap(3), /turn changed/],
+    ]) await t.test(String(message), async (sub) => {
+        const f = twoTurnFixture(sub);
+        await f.sendFirst();
+        f.responses.capability = () => capability;
+        await f.press(asKey("compose-next"));
+        assert.match(f.content(), message);
+        assert.equal(f.uiState.text, "");
+        assert.doesNotMatch(f.content(), /not saved by OpenCode/);
+        assert.deepEqual(f.ops().slice(-2), ["capability", "status"]);
+        await f.press(asKey("status"));
+        assert.match(f.content(), message);
+        for (const key of ["compose-next", "editor", "prepare", "confirm"]) assert.equal(f.props(asKey(key)), undefined);
+    });
+});
+
+test("v2 checks next-slot history before opening the editor and rejects policy drift at review", async (t) => {
+    const f = twoTurnFixture(t);
+    await f.sendFirst();
+    f.responses.status = () => ok({ ...nextSlot().json, priorAttemptID: "different-attempt" });
+    await f.press(asKey("compose-next"));
+    assert.match(f.content(), /turn changed/);
+    assert.equal(f.props(asKey("editor")), undefined);
+    f.responses.status = nextSlot;
+    await f.press(asKey("status"));
+    f.edit(TEXT);
+    f.responses.review = () => ok({ ...v2Review(2).json, policy: { ...POLICY, disclosure: "New policy disclosure." } });
+    await f.press(asKey("prepare"));
+    assert.match(f.content(), /policy changed.*No prompt was sent/);
+    await f.press(asKey("status"));
+    for (const key of ["compose-next", "editor", "prepare", "confirm"]) assert.equal(f.props(asKey(key)), undefined);
+    assert.equal(f.ops().filter((op) => op === "confirm").length, 1);
+});
+
+test("v2 rejects ill-shaped DTOs and never accepts reply text from status", async () => {
+    let response = v2Review(1);
+    const record = [];
+    const api = createFirstSendTransport(spyServer(record, () => response));
+    const reviewed = await api.review(V2, TEXT);
+    assert.ok(Object.isFrozen(reviewed.review) && Object.isFrozen(reviewed.review.policy));
+    for (const fields of [{ nextTurn: 0 }, { nextTurn: 1.5 }, { nextTurn: "1" }, { nextTurn: Number.MAX_SAFE_INTEGER + 1 }, { multiTurn: 1 }, { extra: true }]) {
+        response = ok({ ...v2Cap(1).json, ...fields });
+        assert.equal(await api.capability(V2), null);
+    }
+    for (const fields of [{ attemptID: null }, { reviewID: "" }, { turn: 0 }, { expiresAt: 2.5 }, { extra: true }]) {
+        response = ok({ ...v2Review(1).json, ...fields });
+        assert.equal(await api.review(V2, TEXT), null);
+    }
+    for (const replyText of ["a\r", "\0x", "\x7f", "\u009f", "\u202e", "\u200f", "\u061c", "\ud800", "é".repeat(16385), null]) {
+        response = v2Ack(1, { replyText });
+        assert.equal(await api.confirm(V2, TEXT, reviewed.review), null);
+    }
+    response = v2Ack(1, { replyText: "é".repeat(16384), replyTruncated: false });
+    assert.equal((await api.confirm(V2, TEXT, reviewed.review)).replyText.length, 16384);
+    for (const fields of [{ replyTruncated: 1 }, { attemptID: null }, { extra: true }, { stopReason: "other" }, { multiTurn: null }]) {
+        response = v2Ack(1, fields);
+        assert.equal(await api.confirm(V2, TEXT, reviewed.review), null);
+    }
+    for (const bad of [v2Ack(1, { replyText: REPLY }), v2Ack(1, { replyTruncated: false }),
+        ok({ status: "reserved", turn: 1 }), ok({ status: "not-attempted", turn: 2, priorTurn: null }),
+        ok({ status: "prior-attempt", outcome: "reserved", turn: 1 }), ok({ status: "not-started", turn: 1 })]) {
+        response = bad;
+        assert.equal(await api.status(V2_STATUS), null);
+    }
+    for (const good of [done("not-started"), nextSlot(), ok({ status: "unknown", turn: 1 }), v2Ack(1),
+        ok({ status: "reserved", turn: 1, attemptID: "a" }), ok({ status: "prior-attempt", turn: 1, outcome: "unknown" })]) {
+        response = good;
+        assert.deepEqual(await api.status(V2_STATUS), good.json);
+    }
+    const before = record.length;
+    assert.equal(await api.review(V2_STATUS, TEXT), null);
+    assert.equal(await api.confirm(V2_STATUS, TEXT, reviewed.review), null);
+    assert.equal(await api.confirm({ ...V2, nextTurn: 2 }, TEXT, reviewed.review), null);
+    assert.equal(record.length, before);
+});
+
+test("an explicit v1 binding still uses the same first-send contract as an omitted version", async () => {
+    const record = [];
+    const api = createFirstSendTransport(spyServer(record, (op) => ({ capability: cap(), status: done("not-started"),
+        review: reviewReply(1), confirm: ack() })[op]));
+    for (const binding of [BINDING, { ...BINDING, protocolVersion: 1, multiTurn: false }]) {
+        assert.deepEqual(await api.capability(binding), cap().json);
+        assert.deepEqual(await api.status(binding), done("not-started").json);
+        const { review } = await api.review(binding, TEXT);
+        assert.deepEqual(review, reviewReply(1).json);
+        assert.deepEqual(await api.confirm(binding, TEXT, review), ack().json);
+    }
+    assert.deepEqual(record.slice(0, 4), record.slice(4));
+    assert.ok(record.every((row) => row.path.includes("/first-send-")));
 });

@@ -1,4 +1,5 @@
 const { captureBinding, sameBinding, bindingPolicy, samePolicy, validDraft } = require("./first-send-api");
+const { stepV2, transportBinding, matchesAttempt } = require("./first-send-v2");
 
 const CLOSED = Object.freeze({ phase: "closed" });
 const UNKNOWN = Object.freeze({ status: "unknown" });
@@ -41,6 +42,10 @@ function reading(state, message) {
 function step(state, event) {
     if (event.source && event.source !== state) return [state];
     if (event.type === "close") return [CLOSED];
+    if (event.type === "stale") return state.binding ? [{ phase: "stale", message: STALE }] : [state];
+    if (state.binding?.protocolVersion === 2 || (state === CLOSED && event.binding?.protocolVersion === 2)) {
+        return stepV2(state, event);
+    }
     if (state === CLOSED) {
         if (event.type !== "open") return [state];
         if (event.binding.canSend === false) return reading({ binding: event.binding, grant: false });
@@ -48,8 +53,6 @@ function step(state, event) {
     }
     const { phase, binding } = state;
     switch (event.type) {
-        case "stale":
-            return binding ? [{ phase: "stale", message: STALE }] : [state];
         case "capability":
             if (phase !== "checking") break;
             if (!event.result) return [locked(state, event.attempt, UNAVAILABLE)];
@@ -128,6 +131,9 @@ function createFirstSendController(hooks) {
     function remembered(binding) {
         const entry = binding && attempts.get(target(binding));
         if (!entry) return null;
+        if (entry.protocolVersion === 2 && entry.receipt.status !== "submitting") {
+            return { status: "prior-attempt", outcome: entry.receipt.status === "acknowledged" ? "acknowledged" : "unknown" };
+        }
         if (entry.sessionId === binding.sessionId || ["prior-attempt", "submitting"].includes(entry.receipt.status)) return entry.receipt;
         return { status: "prior-attempt", outcome: entry.receipt.status === "acknowledged" ? "acknowledged" : "unknown" };
     }
@@ -135,6 +141,20 @@ function createFirstSendController(hooks) {
         if (terminal(receipt) || receipt.status === "submitting") {
             attempts.set(target(binding), { sessionId: binding.sessionId, receipt });
         }
+    }
+    function localV2(binding) {
+        const entry = attempts.get(target(binding));
+        if (!entry) return null;
+        if (entry.protocolVersion === 2) return { ...entry, sameSession: entry.sessionId === binding.sessionId };
+        return { receipt: entry.receipt.status === "submitting" ? { status: "submitting" } :
+            { status: "prior-attempt", outcome: entry.receipt.status === "acknowledged" ? "acknowledged" : "unknown" } };
+    }
+    function rememberV2(binding, receipt, recovered = false, sessionId = binding.sessionId) {
+        const { status, turn, attemptID, stopReason, multiTurn } = receipt;
+        // Only receipt metadata survives a dialog/route change. Never put the
+        // reply, draft or review token in the target's recovery ledger.
+        attempts.set(target(binding), { sessionId, protocolVersion: 2, recovered,
+            receipt: { status, turn, attemptID, stopReason, multiTurn } });
     }
     function current(source, opening = false) {
         if (state !== source) return false;
@@ -153,11 +173,17 @@ function createFirstSendController(hooks) {
         if (next === state) return;
         state = next;
         const { phase, binding, message } = next;
-        // Public display data only. No raw replies or bearer tokens. In
-        // particular the sending and status phases do not retain the text.
-        const result = next.receipt ?? (phase === "reading" || phase === "checking" ? remembered(binding) : null);
+        // Public display data only, including a v2 acknowledgement's ephemeral
+        // reply while it's on screen. Review tokens never enter the view.
+        const v2 = binding?.protocolVersion === 2;
+        const result = next.receipt ?? (phase === "reading" || phase === "checking" ?
+            (v2 ? localV2(binding)?.receipt : remembered(binding)) : null);
         view = next === CLOSED ? CLOSED : Object.freeze({
             phase, binding, message, receipt: result && Object.freeze({ ...result }),
+            ...(v2 ? {
+                turn: next.receipt?.turn ?? next.flow?.grant?.nextTurn ?? result?.turn ?? binding.nextTurn,
+                composeNext: phase === "acknowledged" && result?.multiTurn === true,
+            } : {}),
             preview: phase === "review" ? next.text : undefined,
             reviewPolicy: phase === "review" ? next.review.policy : undefined,
         });
@@ -169,12 +195,19 @@ function createFirstSendController(hooks) {
         // The host queues Dialog.Open; the initial request can start before
         // the modal is visible. Its reply still requires the open dialog.
         if (!current(source, opening)) return;
-        const old = remembered(binding);
-        if (effect.type === "confirm") remember(binding, { status: "submitting" });
+        const v2 = binding.protocolVersion === 2;
+        const key = target(binding);
+        const old = v2 ? attempts.get(key) : remembered(binding);
+        const attempt = effect.type === "confirm" && effect.review;
+        if (attempt) {
+            if (v2) rememberV2(binding, { status: "submitting", turn: attempt.turn, attemptID: attempt.attemptID });
+            else remember(binding, { status: "submitting" });
+        }
         let result = null;
         try {
-            if (effect.type === "confirm") result = await hooks.transport.confirm(binding, effect.text, effect.review);
-            else if (effect.type === "review") result = await hooks.transport.review(binding, effect.text);
+            const destination = v2 ? transportBinding(source) : binding;
+            if (effect.type === "confirm") result = await hooks.transport.confirm(destination, effect.text, effect.review);
+            else if (effect.type === "review") result = await hooks.transport.review(destination, effect.text);
             else result = await hooks.transport[effect.type](binding);
         } catch {
             // A rejected Promise has the same uncertainty as a lost HTTP reply.
@@ -182,13 +215,25 @@ function createFirstSendController(hooks) {
         // Settle a dispatched confirmation even if its tab or dialog went
         // away. Do not start a status read on a new connection or route.
         if (effect.type === "confirm") {
-            if (result?.status === "rejected") attempts.delete(target(binding));
-            else remember(binding, terminal(result) ? result : UNKNOWN);
+            if (result?.status === "rejected") {
+                if (v2 && old) attempts.set(key, old);
+                else attempts.delete(key);
+            } else if (v2) {
+                if (!["acknowledged", "unknown"].includes(result?.status) || !matchesAttempt(result, attempt)) result = null;
+                rememberV2(binding, result || { status: "unknown", turn: attempt.turn, attemptID: attempt.attemptID });
+            } else remember(binding, terminal(result) ? result : UNKNOWN);
         }
         if (!current(source)) return;
         switch (effect.type) {
             case "capability": return dispatch({ type: "capability", source, result, attempt: remembered(binding) });
             case "status":
+                if (v2) {
+                    const local = localV2(binding);
+                    if (local?.receipt.status === "unknown" && result?.status === "acknowledged" && matchesAttempt(result, local.receipt)) {
+                        rememberV2(binding, result, true, local.sessionId);
+                    }
+                    return dispatch({ type: "status", source, result, local: localV2(binding) });
+                }
                 // Never replace known acknowledgement with an ambiguous or
                 // negative status, or clear a pending local confirmation.
                 if (terminal(result) && old?.status !== "submitting" &&
@@ -226,7 +271,7 @@ function createFirstSendController(hooks) {
         },
         contextChanged: () => { if (state.binding) current(state); },
         act: (rendered, type) => {
-            if (!["review", "confirm", "read", "back"].includes(type) ||
+            if (!["review", "confirm", "read", "back", "composeNext"].includes(type) ||
                 view !== rendered || !state.binding || !current(state)) return;
             return dispatch({ type, source: state, text: hooks.readDraft(), now: hooks.now(), attempt: remembered(state.binding) });
         },

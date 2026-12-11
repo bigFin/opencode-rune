@@ -17,11 +17,13 @@ use crate::plugin_host::{cx, requests, tasks};
 use crate::session::meta::access;
 use crate::{App, Source, servers::runtime};
 
+mod send;
+use send::{FirstSendAccess, FirstSendProtocol};
+
 pub(super) const PLUGIN: &str = "external-restore";
 const DIALOG: &str = "picker";
 const DEADLINE: Duration = Duration::from_secs(5);
 const FIXTURE_ADAPTER: &str = "fixture-first-send";
-const FIRST_SEND_ROOT: &str = "/api/experimental/external-session/first-send-";
 const FIRST_SEND_COMMAND: &str = "external-restore.first-send";
 static FIRST_SEND: Slot<Option<FirstSendBinding>> = Slot::new();
 
@@ -48,94 +50,6 @@ struct FirstSendBinding {
     vm: u64,
     nonce: String,
     access: FirstSendAccess,
-}
-
-#[derive(Clone)]
-enum FirstSendAccess {
-    Pending,
-    CanSend(FirstSendPolicy),
-    StatusOnly,
-}
-
-impl FirstSendAccess {
-    fn qualify(capability: &Value, read_status: impl FnOnce() -> Option<Value>) -> Option<Self> {
-        if let Some(policy) = FirstSendPolicy::from_capability(capability) {
-            return Some(Self::CanSend(policy));
-        }
-        let denied = capability.as_object()?.len() == 1 && capability["canSend"] == false;
-        if denied && read_status().is_some_and(|receipt| inspectable_receipt(&receipt)) {
-            return Some(Self::StatusOnly);
-        }
-        None
-    }
-
-    fn can_send(&self) -> bool {
-        matches!(self, Self::CanSend(_))
-    }
-}
-
-// Match the strict wire shapes the dialog understands. A negative status is
-// not an attempt or reservation, so it doesn't qualify a status-only binding.
-fn inspectable_receipt(value: &Value) -> bool {
-    let Some(fields) = value.as_object() else {
-        return false;
-    };
-    match (value["status"].as_str(), fields.len()) {
-        (Some("reserved" | "unknown"), 1) => true,
-        (Some("acknowledged"), 2) => matches!(
-            value["stopReason"].as_str(),
-            Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled")
-        ),
-        (Some("prior-attempt"), 2) => {
-            matches!(value["outcome"].as_str(), Some("acknowledged" | "unknown"))
-        }
-        _ => false,
-    }
-}
-
-#[derive(Clone)]
-struct FirstSendPolicy {
-    id: String,
-    revision: String,
-    disclosure: String,
-}
-
-impl FirstSendPolicy {
-    fn from_capability(value: &Value) -> Option<Self> {
-        let value = value.as_object()?;
-        if value.len() != 2 || value.get("canSend")?.as_bool() != Some(true) {
-            return None;
-        }
-        let policy = value.get("policy")?.as_object()?;
-        if policy.len() != 3 {
-            return None;
-        }
-        let id = policy.get("id")?.as_str()?;
-        let revision = policy.get("revision")?.as_str()?;
-        let disclosure = policy.get("disclosure")?.as_str()?;
-        if !valid_identifier(id, 64)
-            || revision.len() != 64
-            || !revision.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            || disclosure.trim().is_empty()
-            || disclosure.encode_utf16().count() > 512
-            // Rust strings already exclude surrogates. Reject Cc and Cf to
-            // match the wire contract without introducing another dependency.
-            || disclosure.chars().any(|c| c.is_control() || matches!(c,
-                '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' |
-                '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}' |
-                '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' |
-                '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' |
-                '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' |
-                '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'))
-        {
-            return None;
-        }
-        Some(Self {
-            id: id.into(),
-            revision: revision.into(),
-            disclosure: disclosure.into(),
-        })
-    }
 }
 
 /// The proof belongs to one actual navigation, not to a `Tracked` write. A
@@ -268,21 +182,6 @@ fn first_send_allowed(server: &Server, adapter: &str) -> bool {
     opt_in.allows(server, adapter, explicit_base.as_deref())
 }
 
-fn first_send_contract(doc: &Value) -> bool {
-    SessionProjection::supports_external_restore(doc)
-        && [
-            ("capability", "firstSendCapability"),
-            ("review", "firstSendReview"),
-            ("confirm", "firstSendConfirm"),
-            ("status", "firstSendStatus"),
-        ]
-        .into_iter()
-        .all(|(segment, op)| {
-            doc["paths"][format!("{FIRST_SEND_ROOT}{segment}")]["post"]["operationId"]
-                == format!("experimental.externalSession.{op}")
-        })
-}
-
 fn qualify_first_send(app: &mut App, binding: FirstSendBinding, server: Server) {
     if !binding.is_current(app) {
         return;
@@ -290,15 +189,15 @@ fn qualify_first_send(app: &mut App, binding: FirstSendBinding, server: Server) 
     *app.kernel.slots.get_mut(&FIRST_SEND) = Some(binding.clone());
     let deliver = app.deliverer();
     tasks::run(move || {
-        if !server
-            .get_timeout("/openapi.json", DEADLINE)
-            .is_ok_and(|doc| first_send_contract(&doc))
-        {
+        let Ok(doc) = server.get_timeout("/openapi.json", DEADLINE) else {
             return;
-        }
+        };
+        let Some(protocol) = FirstSendProtocol::negotiate(&doc) else {
+            return;
+        };
         let directory = super::js::encode_uri(&binding.scope.directory);
         let read = |operation| {
-            let path = format!("{FIRST_SEND_ROOT}{operation}?directory={directory}");
+            let path = format!("{}{operation}?directory={directory}", protocol.root());
             let body = serde_json::json!({
                 "sessionID": &binding.local, "adapterID": &binding.adapter, "externalSessionID": &binding.external
             });
@@ -307,9 +206,9 @@ fn qualify_first_send(app: &mut App, binding: FirstSendBinding, server: Server) 
                 .ok()?;
             (status == 200).then_some(json).flatten()
         };
-        let Some(access) = read("capability")
-            .and_then(|capability| FirstSendAccess::qualify(&capability, || read("status")))
-        else {
+        let Some(access) = read("capability").and_then(|capability| {
+            FirstSendAccess::qualify(protocol, &capability, || read("status"))
+        }) else {
             return;
         };
         deliver(Box::new(move |app, tx| {
@@ -345,11 +244,14 @@ fn first_send_binding(app: &App) -> Option<&FirstSendBinding> {
 
 pub(crate) fn first_send_label(app: &App) -> Option<&'static str> {
     let binding = first_send_binding(app)?;
-    Some(if binding.access.can_send() {
-        "Review first external message"
-    } else {
-        "View first-send status"
-    })
+    Some(
+        match (binding.access.protocol()?, binding.access.can_send()) {
+            (FirstSendProtocol::V1, true) => "Review first external message",
+            (FirstSendProtocol::V1, false) => "View first-send status",
+            (FirstSendProtocol::V2, true) => "Review external message",
+            (FirstSendProtocol::V2, false) => "View external send status",
+        },
+    )
 }
 
 pub(crate) fn open_first_send(app: &mut App, tx: &mut Tx) {
@@ -493,25 +395,34 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
             else {
                 return Ok(Val::NULL);
             };
-            Ok(record(
-                ctx,
-                if binding.access.can_send() { 11 } else { 8 },
-                |r| {
-                    r.str("server", &super::session::server_id(&binding.scope.key));
-                    r.str("directory", &binding.scope.directory);
-                    r.str("projectId", &binding.scope.project);
-                    r.str("sessionId", &binding.local);
-                    r.str("adapterId", &binding.adapter);
-                    r.str("externalId", &binding.external);
-                    r.str("stamp", &binding.nonce);
-                    r.bool("canSend", binding.access.can_send());
-                    if let FirstSendAccess::CanSend(policy) = &binding.access {
-                        r.str("policyId", &policy.id);
-                        r.str("policyRevision", &policy.revision);
-                        r.str("policyDisclosure", &policy.disclosure);
+            let Some(protocol) = binding.access.protocol() else {
+                return Ok(Val::NULL);
+            };
+            let fields = match &binding.access {
+                FirstSendAccess::CanSend(_, Some(_)) => 14,
+                FirstSendAccess::CanSend(_, None) => 13,
+                _ => 10,
+            };
+            Ok(record(ctx, fields, |r| {
+                r.str("server", &super::session::server_id(&binding.scope.key));
+                r.str("directory", &binding.scope.directory);
+                r.str("projectId", &binding.scope.project);
+                r.str("sessionId", &binding.local);
+                r.str("adapterId", &binding.adapter);
+                r.str("externalId", &binding.external);
+                r.str("stamp", &binding.nonce);
+                r.bool("canSend", binding.access.can_send());
+                r.num("protocolVersion", protocol as u8 as f64);
+                if let FirstSendAccess::CanSend(policy, turn) = &binding.access {
+                    r.str("policyId", &policy.id);
+                    r.str("policyRevision", &policy.revision);
+                    r.str("policyDisclosure", &policy.disclosure);
+                    if let Some(turn) = turn {
+                        r.num("nextTurn", turn.number as f64);
                     }
-                },
-            ))
+                }
+                r.bool("multiTurn", matches!(&binding.access, FirstSendAccess::CanSend(_, Some(turn)) if turn.multi_turn));
+            }))
         })
     });
     method(ctx, obj, "Eligible", |_, _| {
@@ -630,71 +541,133 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
 #[cfg(test)]
 mod tests {
     use super::{
-        FirstSendAccess, FirstSendOptIn, FirstSendPolicy, Server, operator_server, valid_identifier,
+        FirstSendAccess, FirstSendOptIn, FirstSendProtocol, Server, Value, operator_server,
+        send::send_v2_contract, valid_identifier,
     };
     use serde_json::json;
 
+    fn restore_doc() -> Value {
+        json!({
+            "openapi": "3.1.0", "info": { "title": "OpenCode", "version": "fixture" },
+            "paths": {
+                "/api/session/{sessionID}": { "get": { "operationId": "session.get", "responses": {
+                    "200": { "content": { "application/json": { "schema": { "type": "object", "required": ["data"],
+                        "properties": { "data": { "$ref": "#/components/schemas/Session.ReadInfo" } }
+                    } } } }
+                } } },
+                "/api/experimental/external-session": { "get": { "operationId": "experimental.externalSession.catalog" } },
+                "/api/experimental/external-session/open": { "post": { "operationId": "experimental.externalSession.open" } }
+            },
+            "components": { "schemas": { "Session.ReadInfo": { "properties": { "experimental": {
+                "required": ["readOnly"], "properties": { "readOnly": { "enum": [true] } }
+            } } } } }
+        })
+    }
+
     #[test]
-    fn positive_capability_requires_exact_safe_policy() {
-        let policy = json!({ "id": "codex.text-only", "revision": "a".repeat(64), "disclosure": "Server policy." });
-        let signed = json!({ "canSend": true, "policy": policy });
-        let parsed = FirstSendPolicy::from_capability(&signed).unwrap();
-        assert_eq!(parsed.id, "codex.text-only");
-        assert_eq!(parsed.revision, "a".repeat(64));
-        assert_eq!(parsed.disclosure, "Server policy.");
-        assert!(matches!(
-            FirstSendAccess::qualify(&signed, || panic!("positive needs no status")),
-            Some(FirstSendAccess::CanSend(_))
-        ));
+    fn v2_requires_all_four_post_operations_and_restore_then_wins_over_v1() {
+        use FirstSendProtocol::{V1, V2};
+        let mut doc = restore_doc();
+        let operations = [
+            ("capability", "Capability"),
+            ("review", "Review"),
+            ("confirm", "Confirm"),
+            ("status", "Status"),
+        ];
+        for (segment, suffix) in operations {
+            doc["paths"][format!("{}{segment}", V1.root())] = json!({ "post": { "operationId": format!("experimental.externalSession.firstSend{suffix}") } });
+        }
+        assert_eq!(FirstSendProtocol::negotiate(&doc), Some(V1));
+        assert!(!send_v2_contract(&doc));
+        for (segment, suffix) in operations {
+            doc["paths"][format!("{}{segment}", V2.root())] = json!({ "post": { "operationId": format!("experimental.externalSession.send{suffix}") } });
+        }
+        assert!(send_v2_contract(&doc));
+        assert_eq!(FirstSendProtocol::negotiate(&doc), Some(V2));
+        for (segment, _) in operations {
+            let mut broken = doc.clone();
+            broken["paths"][format!("{}{segment}", V2.root())] =
+                json!({ "post": { "operationId": "wrong" } });
+            assert!(!send_v2_contract(&broken));
+            assert_eq!(FirstSendProtocol::negotiate(&broken), Some(V1));
+        }
+        for (segment, _) in operations {
+            doc["paths"]
+                .as_object_mut()
+                .unwrap()
+                .remove(&format!("{}{segment}", V1.root()));
+        }
+        assert_eq!(FirstSendProtocol::negotiate(&doc), Some(V2));
+        doc["paths"]["/api/experimental/external-session/open"] = Value::Null;
+        assert!(!send_v2_contract(&doc));
+        assert_eq!(FirstSendProtocol::negotiate(&doc), None);
+    }
+
+    #[test]
+    fn v2_qualifies_only_exact_positive_capabilities() {
+        use FirstSendProtocol::V2;
+        let cap = json!({ "canSend": true, "nextTurn": 2, "multiTurn": true,
+            "policy": { "id": "codex.text-only", "revision": "a".repeat(64), "disclosure": "Server policy." } });
+        let access =
+            FirstSendAccess::qualify(V2, &cap, || panic!("positive needs no status")).unwrap();
+        assert!(access.can_send());
+        assert_eq!(access.protocol(), Some(V2));
+        let FirstSendAccess::CanSend(policy, Some(turn)) = access else {
+            panic!("expected v2 grant")
+        };
+        assert_eq!(turn.number, 2);
+        assert!(turn.multi_turn);
+        assert_eq!(policy.id, "codex.text-only");
         for (key, value) in [
-            ("id", json!(".invalid")),
-            ("revision", json!("A".repeat(64))),
-            ("disclosure", json!("Bad\u{202e}policy")),
-            ("disclosure", json!("🦉".repeat(257))),
-            ("extra", json!(true)),
+            ("nextTurn", json!(0)),
+            ("nextTurn", json!(1.5)),
+            ("nextTurn", json!(9_007_199_254_740_992_u64)),
+            ("multiTurn", json!(1)),
+            ("policy", json!({})),
+            ("unexpected", json!(true)),
         ] {
-            let mut reply = signed.clone();
-            reply["policy"][key] = value;
+            let mut invalid = cap.clone();
+            invalid[key] = value;
             assert!(
-                FirstSendAccess::qualify(&reply, || panic!("malformed positive isn't a denial"))
+                FirstSendAccess::qualify(V2, &invalid, || panic!("invalid positive isn't denial"))
                     .is_none()
             );
         }
     }
 
     #[test]
-    fn exact_denial_exposes_only_inspectable_receipts() {
+    fn v2_denial_qualifies_status_only_with_an_inspectable_receipt() {
+        use FirstSendProtocol::V2;
         let denied = json!({ "canSend": false });
         for receipt in [
-            json!({ "status": "unknown" }),
-            json!({ "status": "reserved" }),
-            json!({ "status": "prior-attempt", "outcome": "unknown" }),
-            json!({ "status": "acknowledged", "stopReason": "end_turn" }),
+            json!({ "status": "unknown", "turn": 1 }),
+            json!({ "status": "reserved", "turn": 1, "attemptID": "a" }),
+            json!({ "status": "acknowledged", "turn": 2, "stopReason": "end_turn", "multiTurn": false }),
+            json!({ "status": "prior-attempt", "outcome": "unknown", "turn": 1 }),
+            json!({ "status": "not-attempted", "turn": 2, "priorTurn": 1, "priorStopReason": "end_turn", "priorAttemptID": "a" }),
         ] {
             assert!(matches!(
-                FirstSendAccess::qualify(&denied, || Some(receipt)),
-                Some(FirstSendAccess::StatusOnly)
+                FirstSendAccess::qualify(V2, &denied, || Some(receipt)),
+                Some(FirstSendAccess::StatusOnly(V2))
             ));
         }
         for receipt in [
             json!({ "status": "not-started" }),
-            json!({ "status": "not-attempted" }),
-            json!({ "status": "acknowledged" }),
-            json!({ "status": "acknowledged", "stopReason": "other" }),
-            json!({ "status": "prior-attempt", "outcome": "reserved" }),
-            json!({ "status": "reserved", "extra": true }),
-            json!(["unknown"]),
+            json!({ "status": "not-attempted", "turn": 2 }),
+            json!({ "status": "not-attempted", "turn": 2, "priorTurn": 0 }),
+            json!({ "status": "reserved", "turn": 1 }),
+            json!({ "status": "unknown", "turn": 2, "attemptID": null }),
+            json!({ "status": "acknowledged", "turn": 2, "stopReason": "end_turn", "multiTurn": true, "replyText": "no" }),
         ] {
-            assert!(FirstSendAccess::qualify(&denied, || Some(receipt)).is_none());
+            assert!(FirstSendAccess::qualify(V2, &denied, || Some(receipt)).is_none());
         }
-        assert!(FirstSendAccess::qualify(&denied, || None).is_none());
-        for invalid in [
-            json!({ "canSend": false, "policy": null }),
-            json!({"canSend": "false"}),
-            json!({}),
-        ] {
-            assert!(FirstSendAccess::qualify(&invalid, || panic!("not an exact denial")).is_none());
-        }
+        assert!(FirstSendAccess::qualify(V2, &denied, || None).is_none());
+        assert!(
+            FirstSendAccess::qualify(V2, &json!({ "canSend": false, "extra": true }), || panic!(
+                "not exact denial"
+            ))
+            .is_none()
+        );
     }
 
     #[test]

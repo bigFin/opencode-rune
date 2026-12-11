@@ -26,12 +26,16 @@ leave the real server's adapter approval and flags alone.
 
 The hook `readBinding()` must return `null` unless the selected live connection
 still qualifies: the route guard has verified the read-only wrapper, the
-selected server advertises the marker and the four first-send POST operations,
+selected server advertises the marker and all four POST operations for the
+negotiated send protocol,
 and the wrapper matches the saved external adoption in the selected project's
 directory on that server. It returns the in-memory
 tuple `{server, directory, projectId, sessionId, adapterId, externalId, stamp,
 canSend}` with `policyId`, `policyRevision`, and `policyDisclosure` only when
-`canSend` is true. `server` is Rune's explicit live server key. Keep the opaque
+`canSend` is true. A missing `protocolVersion` means v1 (`first-send-*`). Rune
+prefers v2 (`send-*`) when the server advertises it. The native binding also
+provides `multiTurn` and, for a positive v2 capability, `nextTurn`.
+`server` is Rune's explicit live server key. Keep the opaque
 IDs exact. `stamp` must change when the route or connection changes, including
 when a connection is replaced under the same key or when switching away and
 back. Notify `bindingChanged` when that proof changes. This prototype checks
@@ -42,8 +46,9 @@ the marker does not contain the adapter or opaque external ID.
 The native `ExternalRestore` service supplies this current-binding proof
 only after verifying the exact marked handoff. A positive capability must
 carry a valid policy; a denied capability can qualify only for reading an
-existing attempt or reservation. After restoring the wrapper again, use
-**View first-send status** to inspect that receipt even if the old plugin VM
+existing attempt or reservation, or for a v2 slot with prior-turn history.
+After restoring the wrapper again, use **View external send status** (v2)
+or **View first-send status** (v1) to inspect that receipt even if the old plugin VM
 or connection is gone. It never offers the draft or send controls. The
 ordinary dock stays read-only, including for direct opens.
 
@@ -62,8 +67,9 @@ ordinary dock stays read-only, including for direct opens.
   requests initial focus on **Cancel** using the native `autofocus` prop.
   Cancel or Escape discards that review and keeps the draft. Closing the
   editor or leaving the guarded route clears its draft. **Send once** echoes
-  only the reviewed policy ID and revision with the token and exact draft. It
-  consumes the active review locally before dispatch; it cannot reuse
+  only the reviewed policy ID and revision with the token and exact draft.
+  V2 also sends the review's attempt ID and turn. The dialog consumes the
+  active review locally before dispatch; it cannot reuse
   expired reviews, stale actions, or tokens this window has already shown.
 - A typed busy refusal is pre-dispatch. Read status after the writer releases,
   then deliberately prepare a fresh review. If a policy changed or could not
@@ -75,10 +81,18 @@ ordinary dock stays read-only, including for direct opens.
   or unavailable status never releases a local uncertain attempt. The
   window remembers that lock across wrapper recreation for the same target;
   the server, not the window, owns the durable fence.
-- A prior attempt blocks sending. An ACP acknowledgement reports a bounded
-  stop reason, not task success. No raw server error, bearer review token or
-  draft is written to a log. The recording fixture retains only structural
-  checks and whether the synthetic text and token matched.
+- In v2, an acknowledgement on a status read resolves a local uncertainty
+  only when both the attempt ID and turn match. The reply is not recoverable
+  from status. A direct acknowledgement may show a bounded plain-text reply
+  for the current dialog only. Closing the dialog, leaving the route, or
+  choosing **Compose next message** discards it. That next-turn action checks
+  a fresh capability and status before offering a blank draft and fresh review.
+  It is never offered on a status-only binding or for an unresolved attempt.
+- In v1, a prior attempt blocks sending. In either protocol, an ACP
+  acknowledgement reports a stop reason, not task success. No raw server
+  error, bearer review token, draft, or ephemeral reply is written to a log.
+  The recording fixture checks request structure and whether the synthetic
+  draft and review token matched.
 
 ## Verification
 

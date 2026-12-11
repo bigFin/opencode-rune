@@ -226,7 +226,9 @@ function registerNativeExternalRestore(ctx, ui) {
         }, ui);
         ctx.AddCommand({
             id: "first-send", title: "Review first external message", hidden: true,
-            run: () => { if (native.FirstSendBinding()) return firstSend.openFromGuardedAction(); },
+            // Both protocols enter here. Read and capture the current native
+            // binding inside the controller, not at command registration.
+            run: () => firstSend?.openFromGuardedAction(),
         });
     }
     const transport = createExternalRestoreTransport(ctx.GetService("Server"));
