@@ -6,6 +6,7 @@ const REVIEW = "first-send-review";
 const EDIT_TITLE = "First external message";
 const REVIEW_TITLE = "Review first external message";
 const STATUS_TITLE = "First-send status";
+const denyKey = (generation) => `first-send-deny-${generation}`;
 
 function quote(value) {
     return JSON.stringify(value).replace(/[\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g,
@@ -84,7 +85,27 @@ function render(ui, view, editor, act, close) {
         case "checking": status(v2 ? "Checking whether the selected server offers external send…" : "Checking whether the selected server offers first send…"); break;
         case "reading": status(v2 ? "Reading external send status. No prompt is sent by this check." : "Reading first-send status. No prompt is sent by this check."); break;
         case "preparing": status("Preparing the review. No prompt is sent by this check."); break;
-        case "sending": status(`Waiting for ${v2 ? "an external send" : "a first-send"} acknowledgement. Closing this dialog does not stop the attempt.`); break;
+        case "sending": {
+            status(`Waiting for ${v2 ? "an external send" : "a first-send"} acknowledgement. Closing this dialog does not stop the attempt.`);
+            if (view.approval) {
+                const { pending, generation } = view.approval;
+                const reason = pending.reason === undefined ? [] : [text("Reason"), text(pending.reason, { dir: "ltr" })];
+                body.push(ui.col({ w: "full", gap: 8 }, [
+                    text(`Approval requested (${binding.adapterId})`, { role: "heading" }),
+                    text("Command"), text(pending.command, { dir: "ltr", mono: true }),
+                    text("Directory"), text(pending.cwd, { dir: "ltr", mono: true }),
+                    ...reason,
+                    text("Allow once permits only this command. Deny refuses it without undoing prior work."),
+                ]));
+                // Fresh control keys for each card so Rune never restores
+                // focus from an earlier request onto the new Allow button.
+                actions.push(ui.button({ key: denyKey(generation), text: "Deny", variant: "contrast",
+                    autofocus: true, onPress: () => act("deny") }));
+                actions.push(ui.button({ key: `first-send-allow-once-${generation}`, text: "Allow once", variant: "ghost",
+                    onPress: () => act("allow-once") }));
+            }
+            break;
+        }
         case "locked":
         case "acknowledged":
             actions.push(ui.button({
@@ -146,44 +167,61 @@ function registerFirstSend(ctx, hooks, suppliedUi) {
     const changed = ctx.CreateSignal();
     const visible = () => Dialog.IsOpen(EDIT) || Dialog.IsOpen(REVIEW);
     let dialogId;
+    let instance;
+    let generation = 0;
     const controller = createFirstSendController({
         transport: createFirstSendTransport(ctx.GetService("Server")),
         readBinding: () => enabled() ? hooks.readBinding() : null,
         readDraft: () => editor.Text(),
         isVisible: visible,
         now: () => Date.now(),
+        delay: (seconds, callback) => task.delay(seconds, callback),
+        // Autofocus covers initial mount; an approval can also arrive after
+        // the dialog already has focus. Never target a reused button key.
+        focusApproval: (generation) => ctx.GetService("Layout").Focus(denyKey(generation)),
         changed: (view) => {
             if (view.phase === "closed" || view.phase === "stale" || view.phase === "checking") editor.SetText("");
             const next = view.phase === "closed" ? null : view.phase === "review" ? REVIEW : EDIT;
             if (dialogId !== next) {
+                const v2 = view.binding?.protocolVersion === 2 || instance !== undefined;
                 dialogId = next;
-                if (next) Dialog.Open(next);
-                else if (visible()) Dialog.Close();
+                instance = next && v2 ? ++generation : undefined;
+                if (next) {
+                    if (instance === undefined) Dialog.Open(next);
+                    else Dialog.Open(next, { instance });
+                } else if (visible()) Dialog.Close();
             }
             changed.Fire();
         },
     });
     editor.Changed.Connect(() => changed.Fire());
     hooks.bindingChanged.Connect(controller.contextChanged);
+    // The active server can disconnect without changing its key or routed
+    // session. Invalidate an interactive token without waiting for a poll.
+    hooks.connectionChanged?.Connect(() => {
+        if (controller.view().binding?.interactiveApprovals === true) controller.contextChanged();
+    });
     for (const id of [EDIT, REVIEW]) {
         ctx.AddDialog({
             id, title: id === REVIEW ? REVIEW_TITLE : EDIT_TITLE, size: "large", layer: "standard",
-            onDismiss: () => {
-                if (id !== dialogId) return;
-                if (id === REVIEW && controller.view().phase === "review") {
+            onDismiss: (data) => {
+                if (id !== dialogId || data?.instance !== instance) return;
+                if (id === REVIEW && controller.view().phase === "review" && (instance === undefined || !Dialog.AnyOpen())) {
                     // The native host has already closed the review on Escape or
                     // outside click. It is still safe to discard that review.
                     controller.dismissReview();
                 } else controller.close();
             },
-            render: () => {
+            render: (_view, props) => {
                 changed.Version();
                 const view = controller.view();
-                if (dialogId !== id || view.phase === "closed") return null;
+                const rendered = props?.data?.instance;
+                if (dialogId !== id || rendered !== instance || view.phase === "closed") return null;
+                const currentDialog = () => Dialog.IsOpen(id) && dialogId === id && instance === rendered;
                 return render(ui, view, editor, (type) => {
-                    task.spawn(async () => { if (Dialog.IsOpen(id)) await controller.act(view, type); });
+                    task.spawn(async () => { if (currentDialog()) await controller.act(view, type); });
                 }, () => {
-                    if (Dialog.IsOpen(id) && controller.view() === view) controller.close();
+                    if (currentDialog() && controller.view() === view) controller.close();
                 });
             },
         });

@@ -18,7 +18,7 @@ use crate::session::meta::access;
 use crate::{App, Source, servers::runtime};
 
 mod send;
-use send::{FirstSendAccess, FirstSendProtocol};
+use send::{FirstSendAccess, FirstSendProtocol, send_approvals_contract};
 
 pub(super) const PLUGIN: &str = "external-restore";
 const DIALOG: &str = "picker";
@@ -188,12 +188,21 @@ fn qualify_first_send(app: &mut App, binding: FirstSendBinding, server: Server) 
     }
     *app.kernel.slots.get_mut(&FIRST_SEND) = Some(binding.clone());
     let deliver = app.deliverer();
+    let operator = FirstSendOptIn::current().operator;
     tasks::run(move || {
         let Ok(doc) = server.get_timeout("/openapi.json", DEADLINE) else {
             return;
         };
         let Some(protocol) = FirstSendProtocol::negotiate(&doc) else {
             return;
+        };
+        // The fixture opt-in alone never grants interactive operator approvals.
+        let approvals = operator && send_approvals_contract(&doc);
+        let no_store = [("Cache-Control".into(), "no-store".into())];
+        let headers = if protocol == FirstSendProtocol::V2 {
+            &no_store[..]
+        } else {
+            &[]
         };
         let directory = super::js::encode_uri(&binding.scope.directory);
         let read = |operation| {
@@ -202,12 +211,12 @@ fn qualify_first_send(app: &mut App, binding: FirstSendBinding, server: Server) 
                 "sessionID": &binding.local, "adapterID": &binding.adapter, "externalSessionID": &binding.external
             });
             let (status, json, _) = server
-                .plugin_request("POST", &path, Some(body), None, &[], Some(DEADLINE))
+                .plugin_request("POST", &path, Some(body), None, headers, Some(DEADLINE))
                 .ok()?;
             (status == 200).then_some(json).flatten()
         };
         let Some(access) = read("capability").and_then(|capability| {
-            FirstSendAccess::qualify(protocol, &capability, || read("status"))
+            FirstSendAccess::qualify(protocol, &capability, approvals, || read("status"))
         }) else {
             return;
         };
@@ -399,7 +408,9 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
                 return Ok(Val::NULL);
             };
             let fields = match &binding.access {
-                FirstSendAccess::CanSend(_, Some(_)) => 14,
+                FirstSendAccess::CanSend(_, Some(turn)) => {
+                    14 + usize::from(turn.interactive_approvals)
+                }
                 FirstSendAccess::CanSend(_, None) => 13,
                 _ => 10,
             };
@@ -419,6 +430,9 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
                     r.str("policyDisclosure", &policy.disclosure);
                     if let Some(turn) = turn {
                         r.num("nextTurn", turn.number as f64);
+                        if turn.interactive_approvals {
+                            r.bool("interactiveApprovals", true);
+                        }
                     }
                 }
                 r.bool("multiTurn", matches!(&binding.access, FirstSendAccess::CanSend(_, Some(turn)) if turn.multi_turn));
@@ -546,7 +560,7 @@ mod tests {
     };
     use serde_json::json;
 
-    fn restore_doc() -> Value {
+    pub(super) fn restore_doc() -> Value {
         json!({
             "openapi": "3.1.0", "info": { "title": "OpenCode", "version": "fixture" },
             "paths": {
@@ -609,7 +623,8 @@ mod tests {
         let cap = json!({ "canSend": true, "nextTurn": 2, "multiTurn": true,
             "policy": { "id": "codex.text-only", "revision": "a".repeat(64), "disclosure": "Server policy." } });
         let access =
-            FirstSendAccess::qualify(V2, &cap, || panic!("positive needs no status")).unwrap();
+            FirstSendAccess::qualify(V2, &cap, false, || panic!("positive needs no status"))
+                .unwrap();
         assert!(access.can_send());
         assert_eq!(access.protocol(), Some(V2));
         let FirstSendAccess::CanSend(policy, Some(turn)) = access else {
@@ -617,6 +632,7 @@ mod tests {
         };
         assert_eq!(turn.number, 2);
         assert!(turn.multi_turn);
+        assert!(!turn.interactive_approvals);
         assert_eq!(policy.id, "codex.text-only");
         for (key, value) in [
             ("nextTurn", json!(0)),
@@ -629,8 +645,10 @@ mod tests {
             let mut invalid = cap.clone();
             invalid[key] = value;
             assert!(
-                FirstSendAccess::qualify(V2, &invalid, || panic!("invalid positive isn't denial"))
-                    .is_none()
+                FirstSendAccess::qualify(V2, &invalid, false, || panic!(
+                    "invalid positive isn't denial"
+                ))
+                .is_none()
             );
         }
     }
@@ -647,7 +665,7 @@ mod tests {
             json!({ "status": "not-attempted", "turn": 2, "priorTurn": 1, "priorStopReason": "end_turn", "priorAttemptID": "a" }),
         ] {
             assert!(matches!(
-                FirstSendAccess::qualify(V2, &denied, || Some(receipt)),
+                FirstSendAccess::qualify(V2, &denied, false, || Some(receipt)),
                 Some(FirstSendAccess::StatusOnly(V2))
             ));
         }
@@ -659,13 +677,16 @@ mod tests {
             json!({ "status": "unknown", "turn": 2, "attemptID": null }),
             json!({ "status": "acknowledged", "turn": 2, "stopReason": "end_turn", "multiTurn": true, "replyText": "no" }),
         ] {
-            assert!(FirstSendAccess::qualify(V2, &denied, || Some(receipt)).is_none());
+            assert!(FirstSendAccess::qualify(V2, &denied, false, || Some(receipt)).is_none());
         }
-        assert!(FirstSendAccess::qualify(V2, &denied, || None).is_none());
+        assert!(FirstSendAccess::qualify(V2, &denied, false, || None).is_none());
         assert!(
-            FirstSendAccess::qualify(V2, &json!({ "canSend": false, "extra": true }), || panic!(
-                "not exact denial"
-            ))
+            FirstSendAccess::qualify(
+                V2,
+                &json!({ "canSend": false, "extra": true }),
+                false,
+                || panic!("not exact denial")
+            )
             .is_none()
         );
     }

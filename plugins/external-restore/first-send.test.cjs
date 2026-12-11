@@ -54,7 +54,7 @@ function spyServer(record, handler) {
     return {
         EncodeUri: encodeURIComponent,
         RequestAsync: async (method, path, body, options) => {
-            const operation = path.match(/\/(?:first-)?send-([a-z]+)\?/)[1];
+            const operation = path.match(/\/(?:first-)?send-([a-z-]+)\?/)[1];
             record.push({
                 operation, method, path, server: options.server, timeout: options.timeout,
                 shape: Object.keys(body).sort().join(","), destination: body.adapterID === "codex-acp" ?
@@ -65,6 +65,8 @@ function spyServer(record, handler) {
                 tokenOrdinal: [1, 2, 3].find((i) => body.reviewID === token(i)),
                 policy: body.policy,
                 turn: body.turn, attemptID: body.attemptID,
+                headers: options.headers, interactiveApprovals: body.interactiveApprovals,
+                approvalToken: body.approvalToken, requestID: body.requestID, decision: body.decision,
             });
             return handler(operation, options, body);
         },
@@ -76,12 +78,17 @@ function fixture(t, configure, operator = false) {
     const modal = new Map();
     const responses = {};
     const jobList = [];
+    const deferredJobs = [];
+    const timers = new Set();
+    const focused = [];
     const changed = signal();
+    const connectionChanged = signal();
     const uiState = {
         enabled: true, binding: BINDING, modal: null, text: "", nextReview: 1,
     };
     const Dialog = {
-        Open: (id) => {
+        Open: (id, data) => {
+            uiState.dialogData = data;
             if (uiState.deferOpen) uiState.pendingModal = id;
             else uiState.modal = id;
         },
@@ -104,29 +111,46 @@ function fixture(t, configure, operator = false) {
     const ctx = {
         CreateEditor: () => editor,
         CreateSignal: signal,
-        GetService: (name) => ({ Dialog, Server })[name],
+        GetService: (name) => ({ Dialog, Server, Layout: { Focus: (key) => focused.push(key) } })[name],
         AddDialog: (spec) => modal.set(spec.id, spec),
     };
     const hooks = {
         [operator ? "enabled" : "fixtureEnabled"]: () => uiState.enabled,
         readBinding: () => uiState.binding,
         bindingChanged: changed,
+        connectionChanged,
     };
     if (configure) configure(uiState, responses);
     const oldTask = globalThis.task;
-    globalThis.task = { spawn: (fn) => { jobList.push(fn()); } };
+    globalThis.task = {
+        spawn: (fn) => { if (uiState.deferSpawn) deferredJobs.push(fn); else jobList.push(fn()); },
+        delay: (seconds, fn) => {
+            assert.equal(seconds, 0.25);
+            timers.add(fn);
+            return { cancel: () => timers.delete(fn) };
+        },
+    };
     t.after(() => { globalThis.task = oldTask; });
     const entry = (operator ? registerFirstSend : registerFirstSendFixture)(ctx, hooks, ui());
+    const rendered = () => nodes(modal.get(uiState.modal)?.render(null, { data: uiState.dialogData }));
     return {
-        entry, record, modal, uiState, responses,
+        entry, record, modal, uiState, responses, focused,
         edit: (text) => { editor.SetText(text); editor.Changed.Fire(); },
         scope: (value) => { uiState.binding = value; changed.Fire(); },
+        disconnect: () => { uiState.binding = null; connectionChanged.Fire(false); },
         open: () => entry.openFromGuardedAction(),
         stage: () => uiState.modal,
         ops: () => record.map((row) => row.operation),
-        content: () => nodes(modal.get(uiState.modal)?.render()).filter((node) => node.type === "text")
+        content: () => rendered().filter((node) => node.type === "text")
             .map((node) => node.args[0]).join("\n"),
-        props: (key) => nodes(modal.get(uiState.modal)?.render()).find((node) => node.args[0]?.key === key)?.args[0],
+        props: (key) => rendered().find((node) => node.args[0]?.key === key)?.args[0],
+        button: (text) => rendered().find((node) => node.type === "button" && node.args[0].text === text)?.args[0],
+        timers: () => timers.size,
+        tick: () => {
+            const batch = [...timers];
+            timers.clear();
+            return Promise.all(batch.map((fn) => fn()));
+        },
         async press(key) {
             const node = this.props(key);
             assert.ok(node && !node.disabled, `Expected active ${key}`);
@@ -134,14 +158,16 @@ function fixture(t, configure, operator = false) {
             await this.flush();
         },
         async flush() {
-            const jobs = jobList.splice(0);
+            const jobs = [...jobList.splice(0), ...deferredJobs.splice(0).map((run) => run())];
             await Promise.all(jobs);
         },
-        escape() {
+        nativeDismiss() {
             const spec = modal.get(uiState.modal);
+            const data = uiState.dialogData;
             Dialog.Close();
-            spec.onDismiss();
+            return () => spec.onDismiss(data);
         },
+        escape() { this.nativeDismiss()(); },
     };
 }
 const asKey = (suffix) => `first-send-${suffix}`;
@@ -929,5 +955,273 @@ test("an explicit v1 binding still uses the same first-send contract as an omitt
         assert.deepEqual(await api.confirm(binding, TEXT, review), ack().json);
     }
     assert.deepEqual(record.slice(0, 4), record.slice(4));
-    assert.ok(record.every((row) => row.path.includes("/first-send-")));
+    assert.ok(record.every((row) => row.path.includes("/first-send-") && row.headers === undefined));
+});
+
+const INTERACTIVE = Object.freeze({ ...V2, interactiveApprovals: true });
+const APPROVAL_TOKEN = "fixture-approval-token";
+const approvalCap = () => ok({ ...v2Cap(1).json, interactiveApprovals: true });
+const pendingRequest = (i, fields) => ({
+    requestID: token(i + 10), attemptID: "attempt-1", kind: "command",
+    command: "  printf '%s\\n' '<b>é</b>'\n\tprintf finished  ", cwd: "/fixture/a & b/é",
+    reason: "Approval for a single command.", expiresAt: 2000, ...fields,
+});
+
+function approvalFixture(t) {
+    const f = fixture(t, (config, responses) => {
+        config.binding = INTERACTIVE;
+        responses.capability = approvalCap;
+        responses.review = () => {
+            const review = config.nextReview++;
+            return ok({ ...v2Review(review, 1).json, approvalToken: review === 1 ? APPROVAL_TOKEN : `${APPROVAL_TOKEN}-${review}` });
+        };
+        responses["approval-pending"] = () => ok({ pending: null });
+        responses["approval-reply"] = () => ok({ applied: true });
+    }, true);
+    return { ...f, async start() {
+        const confirmation = wait();
+        f.responses.confirm = () => confirmation.promise;
+        await f.open();
+        f.edit(TEXT);
+        await f.press(asKey("prepare"));
+        f.props(asKey("confirm")).onPress();
+        const finishing = f.flush();
+        assert.match(f.content(), /Waiting for an external send/);
+        return { confirmation, finishing };
+    } };
+}
+
+test("interactive review and approval DTOs strictly follow the negotiated contract", async () => {
+    const record = [];
+    let response = approvalCap();
+    const api = createFirstSendTransport(spyServer(record, () => response));
+    assert.deepEqual(await api.capability(INTERACTIVE), approvalCap().json);
+    for (const interactiveApprovals of [false, 1, "true", null]) {
+        response = ok({ ...approvalCap().json, interactiveApprovals });
+        assert.equal(await api.capability(INTERACTIVE), null);
+    }
+    response = v2Review(1);
+    assert.equal(await api.review(INTERACTIVE, TEXT), null);
+    for (const approvalToken of [APPROVAL_TOKEN, "", "\t", "x\x7f", "x\u202e", "é".repeat(2049), false]) {
+        response = ok({ ...v2Review(1).json, approvalToken });
+        assert.equal(await api.review(V2, TEXT), null);
+        assert.equal((await api.review(INTERACTIVE, TEXT))?.review.approvalToken, approvalToken === APPROVAL_TOKEN ? APPROVAL_TOKEN : undefined);
+    }
+    const requestID = pendingRequest(1).requestID;
+    const before = record.length;
+    assert.equal(await api.approvalPending(V2, "attempt-1", APPROVAL_TOKEN), null);
+    assert.equal(await api.approvalReply(BINDING, "attempt-1", APPROVAL_TOKEN, requestID, "deny"), null);
+    assert.equal(await api.approvalReply(INTERACTIVE, "attempt-1", APPROVAL_TOKEN, requestID, "allow-always"), null);
+    assert.equal(await api.confirm(V2, TEXT, { ...v2Review(1).json, approvalToken: APPROVAL_TOKEN }), null);
+    assert.equal(record.length, before);
+    for (const applied of [true, false, 1, null]) {
+        response = ok({ applied });
+        assert.deepEqual(await api.approvalReply(INTERACTIVE, "attempt-1", APPROVAL_TOKEN, requestID, "deny"),
+            typeof applied === "boolean" ? { applied } : null);
+    }
+});
+
+test("the fresh capability cannot grant approvals without the native v2 proof or revoke it silently", async (t) => {
+    for (const [binding, capability] of [[V2, approvalCap], [INTERACTIVE, () => v2Cap(1)]]) {
+        await t.test(`native grant: ${binding.interactiveApprovals === true}`, async (sub) => {
+            const f = fixture(sub, (config, responses) => {
+                config.binding = binding;
+                responses.capability = capability;
+            }, true);
+            await f.open();
+            assert.match(f.content(), /unavailable/);
+            assert.equal(f.props(asKey("editor")), undefined);
+            assert.deepEqual(f.ops(), ["capability", "status"]);
+        });
+    }
+});
+
+test("live approvals serialize polling and bind both decisions to one displayed request each", async (t) => {
+    const f = approvalFixture(t);
+    const { confirmation, finishing } = await f.start();
+    assert.equal(f.record[2].interactiveApprovals, true);
+    assert.equal(f.record[3].approvalToken, APPROVAL_TOKEN);
+    assert.equal(f.timers(), 1);
+    const held = wait();
+    f.responses["approval-pending"] = () => held.promise;
+    const polling = f.tick();
+    await f.tick();
+    assert.equal(f.ops().filter((op) => op === "approval-pending").length, 1);
+    const first = pendingRequest(1);
+    held.resolve(ok({ pending: first }));
+    await polling;
+    assert.match(f.content(), /Approval requested \(codex-acp\)/);
+    assert.ok(f.content().includes(`Command\n${first.command}\nDirectory\n${first.cwd}\nReason\n${first.reason}`));
+    assert.match(f.content(), /Allow once permits only this command\. Deny refuses it without undoing prior work\./);
+    assert.ok(!f.content().includes(APPROVAL_TOKEN));
+    const deny = f.button("Deny");
+    const staleAllow = f.button("Allow once");
+    assert.equal(deny.autofocus, true);
+    assert.notEqual(staleAllow.autofocus, true);
+    assert.deepEqual(f.focused, [deny.key]);
+    await f.tick(); // Repeated pending data must not steal focus.
+    assert.deepEqual(f.focused, [deny.key]);
+    // Even an uncertain reply must not retry a decision for this request.
+    f.responses["approval-reply"] = () => { throw new Error("lost reply"); };
+    deny.onPress();
+    deny.onPress();
+    staleAllow.onPress();
+    await f.flush();
+    assert.equal(f.button("Deny"), undefined);
+    await f.tick();
+    assert.equal(f.button("Deny"), undefined);
+    const second = pendingRequest(2, { command: "printf second", reason: undefined });
+    delete second.reason;
+    f.responses["approval-pending"] = () => ok({ pending: second });
+    await f.tick();
+    assert.equal(f.button("Deny").autofocus, true);
+    assert.deepEqual(f.focused, [deny.key, f.button("Deny").key]);
+    assert.notEqual(f.button("Allow once").key, staleAllow.key);
+    const allow = f.button("Allow once");
+    staleAllow.onPress();
+    allow.onPress();
+    allow.onPress();
+    await f.flush();
+    assert.deepEqual(f.record.filter((row) => row.operation === "approval-reply")
+        .map(({ attemptID, approvalToken, requestID, decision }) => [attemptID, approvalToken, requestID, decision]), [
+        [first.attemptID, APPROVAL_TOKEN, first.requestID, "deny"], [second.attemptID, APPROVAL_TOKEN, second.requestID, "allow-once"],
+    ]);
+    const approvalFields = "adapterID,approvalToken,attemptID";
+    assert.ok(f.record.filter((row) => row.operation === "approval-pending").every((row) =>
+        row.shape === `${approvalFields},externalSessionID,sessionID`));
+    assert.ok(f.record.filter((row) => row.operation === "approval-reply").every((row) =>
+        row.shape === `${approvalFields},decision,externalSessionID,requestID,sessionID`));
+    assert.ok(f.record.every(({ path, operation, headers, method, server }) => method === "POST" && server === V2.server &&
+        path === `/api/experimental/external-session/send-${operation}?directory=${encodeURIComponent(V2.directory)}` &&
+        headers["Cache-Control"] === "no-store"));
+    confirmation.resolve(v2Ack(1));
+    await finishing;
+    assert.equal(f.timers(), 0);
+    assert.match(f.content(), /acknowledged Turn 1/);
+});
+
+test("unsafe, expired and unrelated approval records never render or authorize a command", async (t) => {
+    const f = approvalFixture(t);
+    const { confirmation, finishing } = await f.start();
+    f.responses["approval-pending"] = () => ok({ pending: pendingRequest(1) });
+    await f.tick();
+    const previouslyShown = f.button("Allow once").onPress;
+    const bad = [
+        { command: "a\u202eb" }, { command: "a\x07b" }, { command: "a\u200db" }, { command: "a\rb" },
+        { command: "é".repeat(2049) }, { command: "\ud800" }, { command: " " }, { cwd: "relative" },
+        { cwd: "/a\x1bb" }, { cwd: "/a\u2066b" }, { cwd: "/" + "é".repeat(2048) },
+        { reason: "a\0b" }, { reason: "a\u200bb" }, { reason: "é".repeat(257) }, { reason: null },
+        { requestID: "" }, { attemptID: "other" }, { kind: "other" }, { expiresAt: 1000 },
+        { expiresAt: 1000.5 }, { expiresAt: Infinity }, { extra: true },
+    ];
+    for (const fields of bad) {
+        f.responses["approval-pending"] = () => ok({ pending: pendingRequest(1, fields) });
+        await f.tick();
+        assert.equal(f.button("Deny"), undefined);
+        assert.equal(f.button("Allow once"), undefined);
+        assert.doesNotMatch(f.content(), /Approval requested/);
+    }
+    previouslyShown();
+    await f.flush();
+    f.responses["approval-pending"] = () => ok({ pending: pendingRequest(1, { command: "é".repeat(2048) }) });
+    await f.tick();
+    assert.ok(f.content().includes("é".repeat(2048)));
+    const clickAfterExpiry = f.button("Allow once").onPress;
+    Date.now.mock.mockImplementation(() => 2000);
+    clickAfterExpiry();
+    await f.flush();
+    assert.equal(f.button("Allow once"), undefined);
+    assert.ok(!f.ops().includes("approval-reply"));
+    confirmation.resolve(v2Ack(1));
+    await finishing;
+});
+
+test("close and route switches retire approval polling, late replies and async dismiss generations", async (t) => {
+    const f = approvalFixture(t);
+    const first = await f.start();
+    f.responses["approval-pending"] = () => ok({ pending: pendingRequest(1) });
+    await f.tick();
+    const staleAllow = f.button("Allow once").onPress;
+    const oldData = f.uiState.dialogData;
+    const dismissLater = f.nativeDismiss();
+    // Signals can observe the closed modal before Rune runs onDismiss.
+    f.scope(INTERACTIVE);
+    assert.equal(f.timers(), 0);
+    f.scope({ ...INTERACTIVE, server: "replacement-server", stamp: "new-connection" });
+    const second = await f.start();
+    assert.notDeepEqual(f.uiState.dialogData, oldData);
+    f.responses["approval-pending"] = () => ok({ pending: pendingRequest(2, { attemptID: "attempt-2" }) });
+    await f.tick();
+    assert.equal(f.record.at(-1).approvalToken, `${APPROVAL_TOKEN}-2`);
+    dismissLater();
+    staleAllow();
+    await f.flush();
+    assert.match(f.content(), /Approval requested/);
+    assert.equal(f.timers(), 1);
+    const held = wait();
+    f.responses["approval-pending"] = () => held.promise;
+    const polling = f.tick();
+    const allowBeforeSwitch = f.button("Allow once").onPress;
+    f.uiState.deferSpawn = true;
+    allowBeforeSwitch();
+    f.scope({ ...INTERACTIVE, server: "another-replacement", stamp: "third-connection" });
+    held.resolve(ok({ pending: pendingRequest(3, { attemptID: "attempt-2" }) }));
+    await polling;
+    await f.flush();
+    assert.match(f.content(), /guarded session or connection changed/);
+    assert.doesNotMatch(f.content(), /Approval requested/);
+    assert.equal(f.timers(), 0);
+    assert.equal(f.focused.length, 2);
+    assert.ok(!f.ops().includes("approval-reply"));
+    const count = f.ops().length;
+    first.confirmation.resolve(v2Ack(1));
+    second.confirmation.resolve(v2Ack(1, { attemptID: "attempt-2" }));
+    await Promise.all([first.finishing, second.finishing, f.tick()]);
+    assert.equal(f.ops().length, count);
+    assert.ok(!f.record.some((row) => row.server === "another-replacement"));
+});
+
+test("cancel discards the review token and confirmation settlement fences an outstanding poll", async (t) => {
+    const f = approvalFixture(t);
+    await f.open();
+    f.edit(TEXT);
+    await f.press(asKey("prepare"));
+    const staleSend = f.props(asKey("confirm")).onPress;
+    f.escape();
+    assert.equal(f.uiState.text, TEXT);
+    staleSend();
+    await f.flush();
+    assert.deepEqual(f.ops(), ["capability", "status", "review"]);
+    assert.equal(f.timers(), 0);
+    const { confirmation, finishing } = await f.start();
+    assert.equal(f.record.at(-1).approvalToken, `${APPROVAL_TOKEN}-2`);
+    const held = wait();
+    f.responses["approval-pending"] = () => held.promise;
+    const polling = f.tick();
+    confirmation.resolve(v2Ack(1, { attemptID: "attempt-2" }));
+    await finishing;
+    held.resolve(ok({ pending: pendingRequest(1, { attemptID: "attempt-2" }) }));
+    await polling;
+    await f.tick();
+    assert.equal(f.timers(), 0);
+    assert.deepEqual(f.focused, []);
+    assert.match(f.content(), /acknowledged Turn 1/);
+    assert.doesNotMatch(f.content(), /Approval requested/);
+    assert.deepEqual(f.ops().slice(-3), ["review", "confirm", "approval-pending"]);
+});
+
+test("disconnect invalidates interactive approval without waiting for the next poll", async (t) => {
+    const f = approvalFixture(t);
+    const { confirmation, finishing } = await f.start();
+    f.responses["approval-pending"] = () => ok({ pending: pendingRequest(1) });
+    await f.tick();
+    const click = f.button("Allow once").onPress;
+    f.disconnect();
+    assert.equal(f.timers(), 0);
+    assert.equal(f.button("Deny"), undefined);
+    click();
+    await f.flush();
+    confirmation.resolve(v2Ack(1));
+    await finishing;
+    assert.deepEqual(f.ops().slice(-2), ["confirm", "approval-pending"]);
 });

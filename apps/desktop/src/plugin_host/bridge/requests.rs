@@ -701,7 +701,16 @@ pub fn dismiss_dialog(app: &mut App, tx: &mut Tx) {
     close_dialog_overlay(app, tx);
     let found = app.plugins.running().find_map(|(i, p)| (p.half.id == open.plugin).then(|| p.half.contribs.borrow().dialogs.iter().find(|c| c.spec.id == open.id).and_then(|c| c.f("onDismiss").cloned()).map(|f| (i, f))).flatten());
     if let Some((i, f)) = found {
-        super::commands::spawn(app, i, &f, &[], tx);
+        // The bundled external send modal carries a v2 instance stamp. Pass
+        // the data from the modal we took, not whatever is open when JS runs.
+        if matches!(open.id.as_str(), "first-send" | "first-send-review")
+            && matches!(&open.data, Data::Map(_))
+            && app.plugins.list[i].half.is_builtin("external-restore")
+        {
+            super::commands::spawn(app, i, &f, &[open.data], tx);
+        } else {
+            super::commands::spawn(app, i, &f, &[], tx);
+        }
     }
 }
 

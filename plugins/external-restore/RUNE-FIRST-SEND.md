@@ -35,6 +35,8 @@ canSend}` with `policyId`, `policyRevision`, and `policyDisclosure` only when
 `canSend` is true. A missing `protocolVersion` means v1 (`first-send-*`). Rune
 prefers v2 (`send-*`) when the server advertises it. The native binding also
 provides `multiTurn` and, for a positive v2 capability, `nextTurn`.
+`interactiveApprovals: true` is present only for a live v2 operator grant
+whose capability and OpenAPI document both advertise interactive approvals.
 `server` is Rune's explicit live server key. Keep the opaque
 IDs exact. `stamp` must change when the route or connection changes, including
 when a connection is replaced under the same key or when switching away and
@@ -54,12 +56,11 @@ ordinary dock stays read-only, including for direct opens.
 
 ## Review and recovery
 
-- The selected connection receives only the four bare DTOs from the external
-  first-send HTTP contract, using one explicitly encoded `directory` query and
+- The selected connection receives the bare DTOs from the external send HTTP
+  contract, using one explicitly encoded `directory` query and
   the existing authentication. `Review draft` sends the exact text to that
   OpenCode server to prepare a short-lived review; it does not contact the
-  external harness. No ordinary prompt, tool approval, Stop, or transcript
-  action is exposed.
+  external harness. No ordinary prompt, Stop, or transcript action is exposed.
 - The native multiline field has no submit handler. The distinct review
   dialog shows the exact destination, plain-text reviewed policy disclosure,
   and draft with quoted lines. The native grant, dialog capability, and review
@@ -71,6 +72,15 @@ ordinary dock stays read-only, including for direct opens.
   V2 also sends the review's attempt ID and turn. The dialog consumes the
   active review locally before dispatch; it cannot reuse
   expired reviews, stale actions, or tokens this window has already shown.
+- With negotiated v2 interactive approvals, the review returns a separate
+  token that **Send once** echoes. While Rune awaits that send, it checks for
+  a command approval on the same binding. The dialog shows the complete
+  command, working directory, and any reason as plain text. Focus goes to
+  **Deny** by default. **Allow once** permits only the displayed request;
+  neither choice is retried, even if the response is lost. Closing the dialog
+  or leaving the guarded route discards the token and stops polling without
+  deciding the request or stopping the turn. Rune does not log or save the
+  token or command approval details. V1 and non-interactive v2 do not poll.
 - A typed busy refusal is pre-dispatch. Read status after the writer releases,
   then deliberately prepare a fresh review. If a policy changed or could not
   be verified, the old proof cannot be reused, even after a status read.

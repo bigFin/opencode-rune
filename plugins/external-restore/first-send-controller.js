@@ -9,6 +9,7 @@ const UNAVAILABLE = "First send is unavailable for this binding.";
 const NO_STATUS = "Could not read first-send status. This read did not send a prompt.";
 const POLICY_CHANGED = "The harness policy changed. No prompt was sent. Restore this session again to review the current policy.";
 const POLICY_UNVERIFIED = "The harness could not verify the reviewed policy. No prompt was sent. Correct the policy on the server before restoring and reviewing again.";
+const APPROVAL_POLL_SECONDS = 0.25;
 
 function terminal(value) {
     return value != null && ["acknowledged", "unknown", "prior-attempt"].includes(value.status);
@@ -127,6 +128,8 @@ function createFirstSendController(hooks) {
     const seenReviews = new Set();
     let state = CLOSED;
     let view = CLOSED;
+    let approval = null;
+    let cardGeneration = 0;
 
     function remembered(binding) {
         const entry = binding && attempts.get(target(binding));
@@ -171,7 +174,13 @@ function createFirstSendController(hooks) {
     function dispatch(event) {
         const [next, effect] = step(state, event);
         if (next === state) return;
+        stopApprovals();
         state = next;
+        publish();
+        if (effect) return run(next, effect, event.type === "open");
+    }
+    function publish() {
+        const next = state;
         const { phase, binding, message } = next;
         // Public display data only, including a v2 acknowledgement's ephemeral
         // reply while it's on screen. Review tokens never enter the view.
@@ -183,12 +192,63 @@ function createFirstSendController(hooks) {
             ...(v2 ? {
                 turn: next.receipt?.turn ?? next.flow?.grant?.nextTurn ?? result?.turn ?? binding.nextTurn,
                 composeNext: phase === "acknowledged" && result?.multiTurn === true,
+                ...(approval?.card ? { approval: approval.card } : {}),
             } : {}),
             preview: phase === "review" ? next.text : undefined,
             reviewPolicy: phase === "review" ? next.review.policy : undefined,
         });
         hooks.changed(view);
-        if (effect) return run(next, effect, event.type === "open");
+    }
+    function stopApprovals() {
+        if (!approval) return;
+        approval.timer?.cancel();
+        // An HTTP request already dispatched cannot be recalled. Its callback
+        // must not retain a usable token or affect a later dialog/attempt.
+        approval.token = null;
+        approval.card = null;
+        approval = null;
+    }
+    function currentApproval(source, active) {
+        return approval === active && current(source);
+    }
+    function showApproval(active, pending) {
+        const previous = active.card?.pending;
+        if (!pending ? !previous : previous && Object.keys(pending).length === Object.keys(previous).length &&
+            Object.keys(pending).every((key) => pending[key] === previous[key])) return;
+        active.card = pending ? Object.freeze({ pending, generation: ++cardGeneration }) : null;
+        publish();
+        return active.card;
+    }
+    function schedulePoll(source, active) {
+        active.timer = hooks.delay(APPROVAL_POLL_SECONDS, async () => {
+            active.timer = null;
+            if (!currentApproval(source, active)) return;
+            let result;
+            try {
+                result = await hooks.transport.approvalPending(active.destination, active.attemptID, active.token);
+            } catch {
+                // A failed read never authorizes a reply.
+            }
+            if (!currentApproval(source, active)) return;
+            const pending = result?.pending;
+            const card = showApproval(active, pending && pending.expiresAt > hooks.now() && !active.replied.has(pending.requestID) ? pending : null);
+            if (!currentApproval(source, active)) return;
+            if (card && active.card === card) hooks.focusApproval(card.generation);
+            schedulePoll(source, active);
+        });
+    }
+    function decide(source, decision) {
+        const active = approval;
+        const pending = active?.card?.pending;
+        if (!pending || !currentApproval(source, active) || active.replied.has(pending.requestID)) return;
+        if (pending.expiresAt <= hooks.now()) return showApproval(active, null);
+        // Consume before sending. A lost reply is not permission to retry,
+        // even if a subsequent poll still reports this request as pending.
+        active.replied.add(pending.requestID);
+        const requestID = pending.requestID;
+        showApproval(active, null);
+        if (!currentApproval(source, active)) return;
+        return hooks.transport.approvalReply(active.destination, active.attemptID, active.token, requestID, decision);
     }
     async function run(source, effect, opening) {
         const { binding } = source;
@@ -198,23 +258,33 @@ function createFirstSendController(hooks) {
         const v2 = binding.protocolVersion === 2;
         const key = target(binding);
         const old = v2 ? attempts.get(key) : remembered(binding);
-        const attempt = effect.type === "confirm" && effect.review;
-        if (attempt) {
-            if (v2) rememberV2(binding, { status: "submitting", turn: attempt.turn, attemptID: attempt.attemptID });
+        const type = effect.type;
+        const attempt = type === "confirm" && v2 ? { turn: effect.review.turn, attemptID: effect.review.attemptID } : null;
+        if (type === "confirm") {
+            if (v2) rememberV2(binding, { status: "submitting", ...attempt });
             else remember(binding, { status: "submitting" });
         }
         let result = null;
         try {
             const destination = v2 ? transportBinding(source) : binding;
-            if (effect.type === "confirm") result = await hooks.transport.confirm(destination, effect.text, effect.review);
-            else if (effect.type === "review") result = await hooks.transport.review(destination, effect.text);
-            else result = await hooks.transport[effect.type](binding);
+            if (type === "confirm") {
+                const submission = hooks.transport.confirm(destination, effect.text, effect.review);
+                if (effect.review.approvalToken && current(source)) {
+                    approval = { destination, attemptID: attempt.attemptID, token: effect.review.approvalToken,
+                        card: null, replied: new Set(), timer: null };
+                    schedulePoll(source, approval);
+                }
+                effect = null; // The in-flight approval alone owns the token now.
+                result = await submission;
+            } else if (type === "review") result = await hooks.transport.review(destination, effect.text);
+            else result = await hooks.transport[type](binding);
         } catch {
             // A rejected Promise has the same uncertainty as a lost HTTP reply.
         }
         // Settle a dispatched confirmation even if its tab or dialog went
         // away. Do not start a status read on a new connection or route.
-        if (effect.type === "confirm") {
+        if (type === "confirm") {
+            if (state === source) stopApprovals();
             if (result?.status === "rejected") {
                 if (v2 && old) attempts.set(key, old);
                 else attempts.delete(key);
@@ -224,7 +294,7 @@ function createFirstSendController(hooks) {
             } else remember(binding, terminal(result) ? result : UNKNOWN);
         }
         if (!current(source)) return;
-        switch (effect.type) {
+        switch (type) {
             case "capability": return dispatch({ type: "capability", source, result, attempt: remembered(binding) });
             case "status":
                 if (v2) {
@@ -271,8 +341,9 @@ function createFirstSendController(hooks) {
         },
         contextChanged: () => { if (state.binding) current(state); },
         act: (rendered, type) => {
-            if (!["review", "confirm", "read", "back", "composeNext"].includes(type) ||
-                view !== rendered || !state.binding || !current(state)) return;
+            if (view !== rendered || !state.binding || !current(state)) return;
+            if (type === "allow-once" || type === "deny") return decide(state, type);
+            if (!["review", "confirm", "read", "back", "composeNext"].includes(type)) return;
             return dispatch({ type, source: state, text: hooks.readDraft(), now: hooks.now(), attempt: remembered(state.binding) });
         },
     };

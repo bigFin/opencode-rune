@@ -215,9 +215,11 @@ function registerNativeExternalRestore(ctx, ui) {
         const sessions = ctx.GetService("Sessions");
         const servers = ctx.GetService("Servers");
         const tabs = ctx.GetService("Tabs");
+        const connectionChanged = ctx.GetService("Server").Connected;
         const firstSend = registerFirstSend(ctx, {
             enabled,
             readBinding: () => native.FirstSendBinding(),
+            connectionChanged,
             bindingChanged: { Connect: (changed) => {
                 sessions.RoutedChanged.Connect(changed);
                 servers.Changed.Connect(changed);

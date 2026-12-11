@@ -8,7 +8,9 @@ const REJECTIONS = {
 const UUID = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/i;
 const BINDING_FIELDS = ["server", "directory", "projectId", "sessionId", "adapterId", "externalId", "stamp",
     "canSend", "policyId", "policyRevision", "policyDisclosure"];
-const PROTOCOL_FIELDS = ["protocolVersion", "nextTurn", "multiTurn"];
+const PROTOCOL_FIELDS = ["protocolVersion", "nextTurn", "multiTurn", "interactiveApprovals"];
+const ABSOLUTE_PATH = /^(?:\/|[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i;
+const APPROVAL_DECISIONS = ["allow-once", "deny"];
 
 function present(value, max = Infinity) {
     return typeof value === "string" && value.length <= max && value.trim() !== "";
@@ -17,13 +19,15 @@ function present(value, max = Infinity) {
 function validBinding(value) {
     return value != null && present(value.server) && value.server === value.server.trim() &&
         present(value.directory) && !value.directory.includes("\0") &&
-        /^(?:\/|[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i.test(value.directory) &&
+        ABSOLUTE_PATH.test(value.directory) &&
         present(value.projectId) && present(value.stamp) &&
         typeof value.sessionId === "string" && /^ses_[A-Za-z0-9_-]{1,252}$/.test(value.sessionId) &&
         typeof value.adapterId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value.adapterId) &&
         present(value.externalId, 4096) && value.sessionId !== value.externalId &&
         (value.protocolVersion === undefined || value.protocolVersion === 1 || (value.protocolVersion === 2 &&
             (value.canSend === true ? validTurn(value.nextTurn) && typeof value.multiTurn === "boolean" : value.canSend === false))) &&
+        (value.interactiveApprovals === undefined || (value.protocolVersion === 2 &&
+            (value.interactiveApprovals === false || (value.canSend === true && value.interactiveApprovals === true)))) &&
         (value.canSend === false ? value.policyId === undefined && value.policyRevision === undefined &&
             value.policyDisclosure === undefined : canSend(value) && validPolicy(bindingPolicy(value)));
 }
@@ -55,8 +59,8 @@ function validDraft(text) {
     return present(text, 32768) && boundedText(text);
 }
 
-function boundedText(text) {
-    if (typeof text !== "string" || text.length > 32768) return false;
+function boundedText(text, limit = 32768) {
+    if (typeof text !== "string" || text.length > limit) return false;
     let bytes = 0;
     for (let i = 0; i < text.length; i += 1) {
         const unit = text.charCodeAt(i);
@@ -68,7 +72,7 @@ function boundedText(text) {
             bytes += 4;
         } else if (unit >= 0xdc00 && unit <= 0xdfff) return false;
         else bytes += 3;
-        if (bytes > 32768) return false;
+        if (bytes > limit) return false;
     }
     return true;
 }
@@ -111,12 +115,37 @@ function policySnapshot(policy) {
     return Object.freeze({ id: policy.id, revision: policy.revision, disclosure: policy.disclosure });
 }
 
-function validReview(value, v2) {
+function interactive(binding) {
+    return binding?.protocolVersion === 2 && binding.interactiveApprovals === true;
+}
+
+function validApprovalToken(value) {
+    return present(value) && boundedText(value, 4096) && !/[\p{Cc}\p{Cf}]/u.test(value);
+}
+
+function validReview(value, binding) {
+    const v2 = binding.protocolVersion === 2;
     const keys = ["reviewID", "expiresAt", "policy"];
     if (v2) keys.push("attemptID", "turn");
+    if (interactive(binding)) keys.push("approvalToken");
     return exactly(value, keys) && Number.isSafeInteger(value.expiresAt) && validPolicy(value.policy) &&
+        (!interactive(binding) || validApprovalToken(value.approvalToken)) &&
         (v2 ? present(value.reviewID) && present(value.attemptID) && validTurn(value.turn) :
             typeof value.reviewID === "string" && value.reviewID.length === 36 && UUID.test(value.reviewID));
+}
+
+function pendingApproval(value, attemptID) {
+    if (!exactly(value, ["pending"])) return null;
+    const { pending } = value;
+    if (pending === null) return { pending: null };
+    const plain = (text, limit) => boundedText(text, limit) && !/[\p{Cc}\p{Cf}]/u.test(text);
+    if (!hasShape(pending, ["requestID", "attemptID", "kind", "command", "cwd", "expiresAt"], ["reason"]) ||
+        !present(pending.requestID) || pending.attemptID !== attemptID || pending.kind !== "command" ||
+        !present(pending.command) || !boundedText(pending.command, 4096) ||
+        /[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cf}]/u.test(pending.command) ||
+        !plain(pending.cwd, 4096) || !ABSOLUTE_PATH.test(pending.cwd) ||
+        !optional(pending, "reason", (reason) => plain(reason, 512)) || !Number.isSafeInteger(pending.expiresAt)) return null;
+    return { pending: Object.freeze({ ...pending }) };
 }
 
 function validReply(text) {
@@ -175,13 +204,17 @@ function receipt(value, statusRead) {
 function createFirstSendTransport(server) {
     async function request(segment, binding, extra, timeout, decode) {
         if (!validBinding(binding)) return null;
-        const body = { sessionID: binding.sessionId, adapterID: binding.adapterId, externalSessionID: binding.externalId, ...extra };
         try {
             const v2 = binding.protocolVersion === 2;
             const path = `${ROOT}/${v2 ? "send" : "first-send"}-${segment}?directory=${server.EncodeUri(binding.directory)}`;
             // RequestAsync resolves this explicit live server and uses the no-redirect
             // HTTP agent. Do not fall back to a default server or retry a write.
-            const reply = await server.RequestAsync("POST", path, body, { server: binding.server, timeout });
+            const options = { server: binding.server, timeout, ...(v2 ? { headers: { "Cache-Control": "no-store" } } : {}) };
+            const work = server.RequestAsync("POST", path, {
+                sessionID: binding.sessionId, adapterID: binding.adapterId, externalSessionID: binding.externalId, ...extra,
+            }, options);
+            extra = null; // Do not hold an approval or review token in this frame while HTTP runs.
+            const reply = await work;
             const value = reply?.json;
             if (reply?.ok === true && reply.status === 200) return decode(value);
             if (REJECTIONS[segment] && reply?.ok === false && reply.status === 409 &&
@@ -199,9 +232,11 @@ function createFirstSendTransport(server) {
         capability: (binding) => request("capability", binding, {}, 15, (value) => {
             if (exactly(value, ["canSend"]) && value.canSend === false) return { canSend: false };
             if (binding.protocolVersion === 2) {
-                return exactly(value, ["canSend", "nextTurn", "multiTurn", "policy"]) && value.canSend === true &&
+                return hasShape(value, ["canSend", "nextTurn", "multiTurn", "policy"], ["interactiveApprovals"]) &&
+                    value.canSend === true && optional(value, "interactiveApprovals", (flag) => flag === true) &&
                     validTurn(value.nextTurn) && typeof value.multiTurn === "boolean" && validPolicy(value.policy) ?
-                    { canSend: true, nextTurn: value.nextTurn, multiTurn: value.multiTurn, policy: policySnapshot(value.policy) } : null;
+                    { canSend: true, nextTurn: value.nextTurn, multiTurn: value.multiTurn, policy: policySnapshot(value.policy),
+                        ...(value.interactiveApprovals === true ? { interactiveApprovals: true } : {}) } : null;
             }
             if (exactly(value, ["canSend", "policy"]) && value.canSend === true && validPolicy(value.policy)) {
                 return { canSend: true, policy: policySnapshot(value.policy) };
@@ -210,24 +245,37 @@ function createFirstSendTransport(server) {
         }),
         status: (binding) => request("status", binding, {}, 15, (value) =>
             binding.protocolVersion === 2 ? receiptV2(value, true) : receipt(value, true)),
-        review: (binding, text) => canSend(binding) && validDraft(text) ? request("review", binding, { text }, 15, (value) => {
+        review: (binding, text) => canSend(binding) && validDraft(text) ? request("review", binding, {
+            text, ...(interactive(binding) ? { interactiveApprovals: true } : {}),
+        }, 15, (value) => {
             const v2 = binding.protocolVersion === 2;
-            if (!validReview(value, v2)) return null;
+            if (!validReview(value, binding)) return null;
             return { status: "reviewed", review: Object.freeze({ reviewID: value.reviewID,
                 expiresAt: value.expiresAt, policy: policySnapshot(value.policy),
                 ...(v2 ? { attemptID: value.attemptID, turn: value.turn } : {}),
+                ...(interactive(binding) ? { approvalToken: value.approvalToken } : {}),
             }) };
         }) : null,
         confirm: (binding, text, review) => {
             if (!canSend(binding) || !validDraft(text) || !validBinding(binding)) return null;
             const v2 = binding.protocolVersion === 2;
-            if (!validReview(review, v2) || !samePolicy(review.policy, bindingPolicy(binding)) ||
+            if (!validReview(review, binding) || !samePolicy(review.policy, bindingPolicy(binding)) ||
                 (v2 && binding.nextTurn !== review.turn)) return null;
             const fields = v2 ? { attemptID: review.attemptID, turn: review.turn } : {};
             return request("confirm", binding, { text, reviewID: review.reviewID, ...fields,
                 policy: { id: review.policy.id, revision: review.policy.revision },
+                ...(interactive(binding) ? { approvalToken: review.approvalToken } : {}),
             }, 600, (value) => v2 ? receiptV2(value, false) : receipt(value, false));
         },
+        approvalPending: (binding, attemptID, approvalToken) =>
+            interactive(binding) && present(attemptID) && validApprovalToken(approvalToken) ?
+                request("approval-pending", binding, { attemptID, approvalToken }, 5,
+                    (value) => pendingApproval(value, attemptID)) : null,
+        approvalReply: (binding, attemptID, approvalToken, requestID, decision) =>
+            interactive(binding) && present(attemptID) && validApprovalToken(approvalToken) &&
+                present(requestID) && APPROVAL_DECISIONS.includes(decision) ?
+                request("approval-reply", binding, { attemptID, approvalToken, requestID, decision }, 5,
+                    (value) => exactly(value, ["applied"]) && typeof value.applied === "boolean" ? { applied: value.applied } : null) : null,
     };
 }
 

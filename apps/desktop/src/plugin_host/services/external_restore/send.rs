@@ -41,12 +41,14 @@ pub(super) enum FirstSendAccess {
 pub(super) struct NextTurn {
     pub(super) number: u64,
     pub(super) multi_turn: bool,
+    pub(super) interactive_approvals: bool,
 }
 
 impl FirstSendAccess {
     pub(super) fn qualify(
         protocol: FirstSendProtocol,
         capability: &Value,
+        approvals_advertised: bool,
         read_status: impl FnOnce() -> Option<Value>,
     ) -> Option<Self> {
         if let Some(policy) = FirstSendPolicy::from_capability(protocol, capability) {
@@ -55,6 +57,11 @@ impl FirstSendAccess {
                 FirstSendProtocol::V2 => Some(NextTurn {
                     number: turn_number(&capability["nextTurn"])?,
                     multi_turn: capability["multiTurn"].as_bool()?,
+                    interactive_approvals: match capability.get("interactiveApprovals") {
+                        None => false,
+                        Some(Value::Bool(true)) if approvals_advertised => true,
+                        _ => return None,
+                    },
                 }),
             };
             return Some(Self::CanSend(policy, turn));
@@ -178,7 +185,7 @@ impl FirstSendPolicy {
     fn from_capability(protocol: FirstSendProtocol, value: &Value) -> Option<Self> {
         let value = value.as_object()?;
         let fields = if protocol == FirstSendProtocol::V2 {
-            4
+            4 + usize::from(value.contains_key("interactiveApprovals"))
         } else {
             2
         };
@@ -232,6 +239,19 @@ pub(super) fn send_v2_contract(doc: &Value) -> bool {
         })
 }
 
+pub(super) fn send_approvals_contract(doc: &Value) -> bool {
+    send_v2_contract(doc)
+        && [
+            ("approval-pending", "sendApprovalPending"),
+            ("approval-reply", "sendApprovalReply"),
+        ]
+        .into_iter()
+        .all(|(segment, op)| {
+            doc["paths"][format!("{SEND_ROOT}{segment}")]["post"]["operationId"]
+                == format!("experimental.externalSession.{op}")
+        })
+}
+
 fn first_send_contract(doc: &Value) -> bool {
     SessionProjection::supports_external_restore(doc)
         && [
@@ -253,6 +273,50 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn v2_interactive_grant_requires_both_correct_approval_posts_and_literal_true() {
+        use FirstSendProtocol::V2;
+        let mut doc = super::super::tests::restore_doc();
+        for (segment, op) in [
+            ("capability", "Capability"),
+            ("review", "Review"),
+            ("confirm", "Confirm"),
+            ("status", "Status"),
+            ("approval-pending", "ApprovalPending"),
+            ("approval-reply", "ApprovalReply"),
+        ] {
+            doc["paths"][format!("{}{segment}", V2.root())] = json!({ "post": { "operationId": format!("experimental.externalSession.send{op}") } });
+        }
+        let mut cap = json!({ "canSend": true, "nextTurn": 1, "multiTurn": true, "interactiveApprovals": true,
+            "policy": { "id": "codex.interactive", "revision": "a".repeat(64), "disclosure": "Operator policy." } });
+        let qualify = |doc: &Value, cap: &Value| {
+            FirstSendAccess::qualify(V2, cap, send_approvals_contract(doc), || {
+                panic!("not a denial")
+            })
+        };
+        assert!(send_approvals_contract(&doc));
+        assert!(
+            matches!(qualify(&doc, &cap), Some(FirstSendAccess::CanSend(_, Some(turn))) if turn.interactive_approvals)
+        );
+        for segment in ["approval-pending", "approval-reply"] {
+            let mut partial = doc.clone();
+            let path = format!("{}{segment}", V2.root());
+            partial["paths"].as_object_mut().unwrap().remove(&path);
+            assert!(send_v2_contract(&partial));
+            assert!(!send_approvals_contract(&partial));
+            assert!(qualify(&partial, &cap).is_none());
+            partial["paths"][path] = json!({ "post": { "operationId": "wrong" } });
+            assert!(qualify(&partial, &cap).is_none());
+        }
+        for invalid in [json!(false), json!("true"), Value::Null] {
+            cap["interactiveApprovals"] = invalid;
+            assert!(qualify(&doc, &cap).is_none());
+        }
+        cap["interactiveApprovals"] = json!(true);
+        cap["extra"] = json!(true);
+        assert!(qualify(&doc, &cap).is_none());
+    }
+
+    #[test]
     fn positive_capability_requires_exact_safe_policy() {
         let policy = json!({ "id": "codex.text-only", "revision": "a".repeat(64), "disclosure": "Server policy." });
         let signed = json!({ "canSend": true, "policy": policy });
@@ -261,7 +325,7 @@ mod tests {
         assert_eq!(parsed.revision, "a".repeat(64));
         assert_eq!(parsed.disclosure, "Server policy.");
         assert!(matches!(
-            FirstSendAccess::qualify(FirstSendProtocol::V1, &signed, || panic!(
+            FirstSendAccess::qualify(FirstSendProtocol::V1, &signed, false, || panic!(
                 "positive needs no status"
             )),
             Some(FirstSendAccess::CanSend(_, None))
@@ -276,7 +340,7 @@ mod tests {
             let mut reply = signed.clone();
             reply["policy"][key] = value;
             assert!(
-                FirstSendAccess::qualify(FirstSendProtocol::V1, &reply, || panic!(
+                FirstSendAccess::qualify(FirstSendProtocol::V1, &reply, false, || panic!(
                     "malformed positive isn't a denial"
                 ))
                 .is_none()
@@ -294,7 +358,7 @@ mod tests {
             json!({ "status": "acknowledged", "stopReason": "end_turn" }),
         ] {
             assert!(matches!(
-                FirstSendAccess::qualify(FirstSendProtocol::V1, &denied, || Some(receipt)),
+                FirstSendAccess::qualify(FirstSendProtocol::V1, &denied, false, || Some(receipt)),
                 Some(FirstSendAccess::StatusOnly(FirstSendProtocol::V1))
             ));
         }
@@ -308,18 +372,18 @@ mod tests {
             json!(["unknown"]),
         ] {
             assert!(
-                FirstSendAccess::qualify(FirstSendProtocol::V1, &denied, || Some(receipt))
+                FirstSendAccess::qualify(FirstSendProtocol::V1, &denied, false, || Some(receipt))
                     .is_none()
             );
         }
-        assert!(FirstSendAccess::qualify(FirstSendProtocol::V1, &denied, || None).is_none());
+        assert!(FirstSendAccess::qualify(FirstSendProtocol::V1, &denied, false, || None).is_none());
         for invalid in [
             json!({ "canSend": false, "policy": null }),
             json!({"canSend": "false"}),
             json!({}),
         ] {
             assert!(
-                FirstSendAccess::qualify(FirstSendProtocol::V1, &invalid, || panic!(
+                FirstSendAccess::qualify(FirstSendProtocol::V1, &invalid, false, || panic!(
                     "not an exact denial"
                 ))
                 .is_none()
