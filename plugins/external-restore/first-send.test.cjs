@@ -65,7 +65,7 @@ function spyServer(record, handler) {
                 tokenOrdinal: [1, 2, 3].find((i) => body.reviewID === token(i)),
                 policy: body.policy,
                 turn: body.turn, attemptID: body.attemptID,
-                headers: options.headers, interactiveApprovals: body.interactiveApprovals,
+                headers: options.headers, approvalMode: body.approvalMode,
                 approvalToken: body.approvalToken, requestID: body.requestID, decision: body.decision,
             });
             return handler(operation, options, body);
@@ -958,22 +958,26 @@ test("an explicit v1 binding still uses the same first-send contract as an omitt
     assert.ok(record.every((row) => row.path.includes("/first-send-") && row.headers === undefined));
 });
 
-const INTERACTIVE = Object.freeze({ ...V2, interactiveApprovals: true });
+const APPROVAL_MODE = "reject-effect-v1";
+const INTERACTIVE = Object.freeze({ ...V2, approvalMode: APPROVAL_MODE });
 const APPROVAL_TOKEN = "fixture-approval-token";
-const approvalCap = () => ok({ ...v2Cap(1).json, interactiveApprovals: true });
+const approvalCap = (turn = 1) => ok({ ...v2Cap(turn).json, approvalMode: APPROVAL_MODE });
+const approvalAttempt = (i) => token(i + 100);
+const approvalAck = (turn, extras = {}) => v2Ack(turn, { attemptID: approvalAttempt(turn), ...extras });
 const pendingRequest = (i, fields) => ({
-    requestID: token(i + 10), attemptID: "attempt-1", kind: "command",
+    requestID: token(i + 10), attemptID: approvalAttempt(1), kind: "command",
     command: "  printf '%s\\n' '<b>é</b>'\n\tprintf finished  ", cwd: "/fixture/a & b/é",
-    reason: "Approval for a single command.", expiresAt: 2000, ...fields,
+    reason: "Approval for a single command.", rejectEffect: "decline", expiresAt: 2000, ...fields,
 });
 
 function approvalFixture(t) {
     const f = fixture(t, (config, responses) => {
         config.binding = INTERACTIVE;
-        responses.capability = approvalCap;
+        responses.capability = () => approvalCap();
         responses.review = () => {
             const review = config.nextReview++;
-            return ok({ ...v2Review(review, 1).json, approvalToken: review === 1 ? APPROVAL_TOKEN : `${APPROVAL_TOKEN}-${review}` });
+            return ok({ ...v2Review(review, 1).json, attemptID: approvalAttempt(review),
+                approvalToken: review === 1 ? APPROVAL_TOKEN : `${APPROVAL_TOKEN}-${review}` });
         };
         responses["approval-pending"] = () => ok({ pending: null });
         responses["approval-reply"] = () => ok({ applied: true });
@@ -996,10 +1000,13 @@ test("interactive review and approval DTOs strictly follow the negotiated contra
     let response = approvalCap();
     const api = createFirstSendTransport(spyServer(record, () => response));
     assert.deepEqual(await api.capability(INTERACTIVE), approvalCap().json);
-    for (const interactiveApprovals of [false, 1, "true", null]) {
-        response = ok({ ...approvalCap().json, interactiveApprovals });
+    for (const fields of [{ approvalMode: "reject-effect-v2" }, { approvalMode: true }, { approvalMode: null },
+        { interactiveApprovals: true }]) {
+        response = ok({ ...v2Cap(1).json, ...fields });
         assert.equal(await api.capability(INTERACTIVE), null);
     }
+    response = ok({ ...approvalCap().json, interactiveApprovals: true });
+    assert.equal(await api.capability(INTERACTIVE), null);
     response = v2Review(1);
     assert.equal(await api.review(INTERACTIVE, TEXT), null);
     for (const approvalToken of [APPROVAL_TOKEN, "", "\t", "x\x7f", "x\u202e", "é".repeat(2049), false]) {
@@ -1009,21 +1016,30 @@ test("interactive review and approval DTOs strictly follow the negotiated contra
     }
     const requestID = pendingRequest(1).requestID;
     const before = record.length;
-    assert.equal(await api.approvalPending(V2, "attempt-1", APPROVAL_TOKEN), null);
-    assert.equal(await api.approvalReply(BINDING, "attempt-1", APPROVAL_TOKEN, requestID, "deny"), null);
-    assert.equal(await api.approvalReply(INTERACTIVE, "attempt-1", APPROVAL_TOKEN, requestID, "allow-always"), null);
+    assert.equal(await api.approvalPending(V2, approvalAttempt(1), APPROVAL_TOKEN), null);
+    assert.equal(await api.approvalReply(BINDING, approvalAttempt(1), APPROVAL_TOKEN, requestID, "deny"), null);
+    assert.equal(await api.approvalReply(INTERACTIVE, approvalAttempt(1), APPROVAL_TOKEN, requestID, "allow-always"), null);
+    assert.equal(await api.approvalReply(INTERACTIVE, approvalAttempt(1), APPROVAL_TOKEN, "not-a-uuid", "deny"), null);
     assert.equal(await api.confirm(V2, TEXT, { ...v2Review(1).json, approvalToken: APPROVAL_TOKEN }), null);
+    assert.equal(await api.confirm(INTERACTIVE, TEXT, v2Review(1).json), null);
     assert.equal(record.length, before);
+    response = ok({ pending: pendingRequest(1, { attemptID: "not-a-uuid" }) });
+    assert.equal(await api.approvalPending(INTERACTIVE, "not-a-uuid", APPROVAL_TOKEN), null);
     for (const applied of [true, false, 1, null]) {
         response = ok({ applied });
-        assert.deepEqual(await api.approvalReply(INTERACTIVE, "attempt-1", APPROVAL_TOKEN, requestID, "deny"),
+        assert.deepEqual(await api.approvalReply(INTERACTIVE, approvalAttempt(1), APPROVAL_TOKEN, requestID, "deny"),
             typeof applied === "boolean" ? { applied } : null);
     }
 });
 
 test("the fresh capability cannot grant approvals without the native v2 proof or revoke it silently", async (t) => {
-    for (const [binding, capability] of [[V2, approvalCap], [INTERACTIVE, () => v2Cap(1)]]) {
-        await t.test(`native grant: ${binding.interactiveApprovals === true}`, async (sub) => {
+    for (const [name, binding, capability] of [
+        ["ungranted mode", V2, () => approvalCap()],
+        ["dropped mode", INTERACTIVE, () => v2Cap(1)],
+        ["legacy boolean", INTERACTIVE, () => ok({ ...v2Cap(1).json, interactiveApprovals: true })],
+        ["unknown mode", INTERACTIVE, () => ok({ ...v2Cap(1).json, approvalMode: "reject-effect-v2" })],
+    ]) {
+        await t.test(name, async (sub) => {
             const f = fixture(sub, (config, responses) => {
                 config.binding = binding;
                 responses.capability = capability;
@@ -1036,11 +1052,24 @@ test("the fresh capability cannot grant approvals without the native v2 proof or
     }
 });
 
+test("legacy or unknown approval negotiation in the native binding fails closed before transport", async (t) => {
+    for (const [field, value] of [["interactiveApprovals", true], ["approvalMode", "reject-effect-v2"]]) {
+        await t.test(field, async (sub) => {
+            const f = fixture(sub, (config) => { config.binding = { ...V2, [field]: value }; }, true);
+            await f.open();
+            assert.equal(f.stage(), null);
+            assert.deepEqual(f.ops(), []);
+        });
+    }
+});
+
 test("live approvals serialize polling and bind both decisions to one displayed request each", async (t) => {
     const f = approvalFixture(t);
     const { confirmation, finishing } = await f.start();
-    assert.equal(f.record[2].interactiveApprovals, true);
+    assert.equal(f.record[2].approvalMode, APPROVAL_MODE);
+    assert.equal(f.record[2].shape, "adapterID,approvalMode,externalSessionID,sessionID,text");
     assert.equal(f.record[3].approvalToken, APPROVAL_TOKEN);
+    assert.equal(f.record[3].shape, "adapterID,approvalToken,attemptID,externalSessionID,policy,reviewID,sessionID,text,turn");
     assert.equal(f.timers(), 1);
     const held = wait();
     f.responses["approval-pending"] = () => held.promise;
@@ -1052,11 +1081,12 @@ test("live approvals serialize polling and bind both decisions to one displayed 
     await polling;
     assert.match(f.content(), /Approval requested \(codex-acp\)/);
     assert.ok(f.content().includes(`Command\n${first.command}\nDirectory\n${first.cwd}\nReason\n${first.reason}`));
-    assert.match(f.content(), /Allow once permits only this command\. Deny refuses it without undoing prior work\./);
+    assert.ok(f.content().includes("Allow once runs only this command and grants no future permission. Deny refuses it without undoing prior work."));
     assert.ok(!f.content().includes(APPROVAL_TOKEN));
     const deny = f.button("Deny");
     const staleAllow = f.button("Allow once");
     assert.equal(deny.autofocus, true);
+    assert.equal(f.button("Deny and stop turn"), undefined);
     assert.notEqual(staleAllow.autofocus, true);
     assert.deepEqual(f.focused, [deny.key]);
     await f.tick(); // Repeated pending data must not steal focus.
@@ -1094,10 +1124,51 @@ test("live approvals serialize polling and bind both decisions to one displayed 
     assert.ok(f.record.every(({ path, operation, headers, method, server }) => method === "POST" && server === V2.server &&
         path === `/api/experimental/external-session/send-${operation}?directory=${encodeURIComponent(V2.directory)}` &&
         headers["Cache-Control"] === "no-store"));
-    confirmation.resolve(v2Ack(1));
+    confirmation.resolve(approvalAck(1));
     await finishing;
     assert.equal(f.timers(), 0);
     assert.match(f.content(), /acknowledged Turn 1/);
+});
+
+test("Deny and stop turn submits deny, then a cancelled acknowledgement permits Turn 2", async (t) => {
+    const f = approvalFixture(t);
+    const { confirmation, finishing } = await f.start();
+    const pending = pendingRequest(1, { rejectEffect: "cancel" });
+    f.responses["approval-pending"] = () => ok({ pending });
+    await f.tick();
+    assert.ok(f.content().includes("Denying stops this turn in the external harness without undoing prior work. Allow once runs only this command and grants no future permission."));
+    const deny = f.button("Deny and stop turn");
+    assert.equal(deny.autofocus, true);
+    assert.deepEqual(f.focused, [deny.key]);
+    assert.equal(f.button("Deny"), undefined);
+    assert.notEqual(f.button("Allow once").autofocus, true);
+    deny.onPress();
+    await f.flush();
+    assert.deepEqual(f.record.filter((row) => row.operation === "approval-reply")
+        .map(({ attemptID, approvalToken, requestID, decision }) => [attemptID, approvalToken, requestID, decision]),
+    [[pending.attemptID, APPROVAL_TOKEN, pending.requestID, "deny"]]);
+    assert.equal(f.button("Compose next message"), undefined);
+    confirmation.resolve(approvalAck(1, { stopReason: "cancelled" }));
+    await finishing;
+    assert.equal(f.timers(), 0);
+    assert.match(f.content(), /acknowledged Turn 1 \(cancelled\)/);
+    assert.equal(f.button("Compose next message").text, "Compose next message");
+
+    f.responses.capability = () => approvalCap(2);
+    f.responses.status = () => ok({ ...nextSlot().json, priorAttemptID: pending.attemptID, priorStopReason: "cancelled" });
+    f.responses.review = () => ok({ ...v2Review(2).json, attemptID: approvalAttempt(2), approvalToken: `${APPROVAL_TOKEN}-2` });
+    f.responses.confirm = () => approvalAck(2);
+    await f.press(asKey("compose-next"));
+    assert.match(f.content(), /Turn 2/);
+    assert.equal(f.uiState.text, "");
+    assert.deepEqual(f.ops().slice(-2), ["capability", "status"]);
+    f.edit(TEXT);
+    await f.press(asKey("prepare"));
+    await f.press(asKey("confirm"));
+    assert.equal(f.record.at(-2).approvalMode, APPROVAL_MODE);
+    assert.equal(f.record.at(-1).turn, 2);
+    assert.equal(f.record.at(-1).approvalToken, `${APPROVAL_TOKEN}-2`);
+    assert.match(f.content(), /acknowledged Turn 2/);
 });
 
 test("unsafe, expired and unrelated approval records never render or authorize a command", async (t) => {
@@ -1111,13 +1182,17 @@ test("unsafe, expired and unrelated approval records never render or authorize a
         { command: "é".repeat(2049) }, { command: "\ud800" }, { command: " " }, { cwd: "relative" },
         { cwd: "/a\x1bb" }, { cwd: "/a\u2066b" }, { cwd: "/" + "é".repeat(2048) },
         { reason: "a\0b" }, { reason: "a\u200bb" }, { reason: "é".repeat(257) }, { reason: null },
-        { requestID: "" }, { attemptID: "other" }, { kind: "other" }, { expiresAt: 1000 },
+        { requestID: "" }, { requestID: "not-a-uuid" }, { attemptID: approvalAttempt(2) },
+        { kind: "other" }, { expiresAt: 1000 }, { rejectEffect: "stop" }, { rejectEffect: null },
         { expiresAt: 1000.5 }, { expiresAt: Infinity }, { extra: true },
     ];
-    for (const fields of bad) {
-        f.responses["approval-pending"] = () => ok({ pending: pendingRequest(1, fields) });
+    const missingEffect = pendingRequest(1);
+    delete missingEffect.rejectEffect;
+    for (const pending of [missingEffect, ...bad.map((fields) => pendingRequest(1, fields))]) {
+        f.responses["approval-pending"] = () => ok({ pending });
         await f.tick();
         assert.equal(f.button("Deny"), undefined);
+        assert.equal(f.button("Deny and stop turn"), undefined);
         assert.equal(f.button("Allow once"), undefined);
         assert.doesNotMatch(f.content(), /Approval requested/);
     }
@@ -1132,7 +1207,7 @@ test("unsafe, expired and unrelated approval records never render or authorize a
     await f.flush();
     assert.equal(f.button("Allow once"), undefined);
     assert.ok(!f.ops().includes("approval-reply"));
-    confirmation.resolve(v2Ack(1));
+    confirmation.resolve(approvalAck(1));
     await finishing;
 });
 
@@ -1150,7 +1225,7 @@ test("close and route switches retire approval polling, late replies and async d
     f.scope({ ...INTERACTIVE, server: "replacement-server", stamp: "new-connection" });
     const second = await f.start();
     assert.notDeepEqual(f.uiState.dialogData, oldData);
-    f.responses["approval-pending"] = () => ok({ pending: pendingRequest(2, { attemptID: "attempt-2" }) });
+    f.responses["approval-pending"] = () => ok({ pending: pendingRequest(2, { attemptID: approvalAttempt(2) }) });
     await f.tick();
     assert.equal(f.record.at(-1).approvalToken, `${APPROVAL_TOKEN}-2`);
     dismissLater();
@@ -1165,7 +1240,7 @@ test("close and route switches retire approval polling, late replies and async d
     f.uiState.deferSpawn = true;
     allowBeforeSwitch();
     f.scope({ ...INTERACTIVE, server: "another-replacement", stamp: "third-connection" });
-    held.resolve(ok({ pending: pendingRequest(3, { attemptID: "attempt-2" }) }));
+    held.resolve(ok({ pending: pendingRequest(3, { attemptID: approvalAttempt(2) }) }));
     await polling;
     await f.flush();
     assert.match(f.content(), /guarded session or connection changed/);
@@ -1174,8 +1249,8 @@ test("close and route switches retire approval polling, late replies and async d
     assert.equal(f.focused.length, 2);
     assert.ok(!f.ops().includes("approval-reply"));
     const count = f.ops().length;
-    first.confirmation.resolve(v2Ack(1));
-    second.confirmation.resolve(v2Ack(1, { attemptID: "attempt-2" }));
+    first.confirmation.resolve(approvalAck(1));
+    second.confirmation.resolve(approvalAck(1, { attemptID: approvalAttempt(2) }));
     await Promise.all([first.finishing, second.finishing, f.tick()]);
     assert.equal(f.ops().length, count);
     assert.ok(!f.record.some((row) => row.server === "another-replacement"));
@@ -1198,9 +1273,9 @@ test("cancel discards the review token and confirmation settlement fences an out
     const held = wait();
     f.responses["approval-pending"] = () => held.promise;
     const polling = f.tick();
-    confirmation.resolve(v2Ack(1, { attemptID: "attempt-2" }));
+    confirmation.resolve(approvalAck(1, { attemptID: approvalAttempt(2) }));
     await finishing;
-    held.resolve(ok({ pending: pendingRequest(1, { attemptID: "attempt-2" }) }));
+    held.resolve(ok({ pending: pendingRequest(1, { attemptID: approvalAttempt(2) }) }));
     await polling;
     await f.tick();
     assert.equal(f.timers(), 0);
@@ -1221,7 +1296,7 @@ test("disconnect invalidates interactive approval without waiting for the next p
     assert.equal(f.button("Deny"), undefined);
     click();
     await f.flush();
-    confirmation.resolve(v2Ack(1));
+    confirmation.resolve(approvalAck(1));
     await finishing;
     assert.deepEqual(f.ops().slice(-2), ["confirm", "approval-pending"]);
 });

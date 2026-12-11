@@ -108,7 +108,7 @@ function stepV2(state, event) {
             if (!result?.canSend) message = UNAVAILABLE;
             // A fresh capability alone cannot authorize approval operations.
             // The native binding proves the OpenAPI contract and operator opt-in.
-            else if ((result.interactiveApprovals === true) !== (binding.interactiveApprovals === true)) message = UNAVAILABLE;
+            else if (result.approvalMode !== binding.approvalMode) message = UNAVAILABLE;
             else if (!samePolicy(result.policy, bindingPolicy(binding))) message = POLICY_CHANGED;
             else if (state.after && result.nextTurn !== state.after.turn + 1) message = WRONG_TURN;
             return reading(binding, message ? { mode: "blocked", message } :

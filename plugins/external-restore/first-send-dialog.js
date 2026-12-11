@@ -1,4 +1,4 @@
-const { createFirstSendTransport, validDraft } = require("./first-send-api");
+const { createFirstSendTransport, hasRejectEffectApprovals, validDraft } = require("./first-send-api");
 const { createFirstSendController } = require("./first-send-controller");
 
 const EDIT = "first-send";
@@ -89,17 +89,21 @@ function render(ui, view, editor, act, close) {
             status(`Waiting for ${v2 ? "an external send" : "a first-send"} acknowledgement. Closing this dialog does not stop the attempt.`);
             if (view.approval) {
                 const { pending, generation } = view.approval;
+                const cancelsTurn = pending.rejectEffect === "cancel";
+                if (!cancelsTurn && pending.rejectEffect !== "decline") break;
                 const reason = pending.reason === undefined ? [] : [text("Reason"), text(pending.reason, { dir: "ltr" })];
                 body.push(ui.col({ w: "full", gap: 8 }, [
                     text(`Approval requested (${binding.adapterId})`, { role: "heading" }),
                     text("Command"), text(pending.command, { dir: "ltr", mono: true }),
                     text("Directory"), text(pending.cwd, { dir: "ltr", mono: true }),
                     ...reason,
-                    text("Allow once permits only this command. Deny refuses it without undoing prior work."),
+                    text(cancelsTurn ?
+                        "Denying stops this turn in the external harness without undoing prior work. Allow once runs only this command and grants no future permission." :
+                        "Allow once runs only this command and grants no future permission. Deny refuses it without undoing prior work."),
                 ]));
                 // Fresh control keys for each card so Rune never restores
                 // focus from an earlier request onto the new Allow button.
-                actions.push(ui.button({ key: denyKey(generation), text: "Deny", variant: "contrast",
+                actions.push(ui.button({ key: denyKey(generation), text: cancelsTurn ? "Deny and stop turn" : "Deny", variant: "contrast",
                     autofocus: true, onPress: () => act("deny") }));
                 actions.push(ui.button({ key: `first-send-allow-once-${generation}`, text: "Allow once", variant: "ghost",
                     onPress: () => act("allow-once") }));
@@ -199,7 +203,7 @@ function registerFirstSend(ctx, hooks, suppliedUi) {
     // The active server can disconnect without changing its key or routed
     // session. Invalidate an interactive token without waiting for a poll.
     hooks.connectionChanged?.Connect(() => {
-        if (controller.view().binding?.interactiveApprovals === true) controller.contextChanged();
+        if (hasRejectEffectApprovals(controller.view().binding)) controller.contextChanged();
     });
     for (const id of [EDIT, REVIEW]) {
         ctx.AddDialog({

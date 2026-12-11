@@ -409,7 +409,7 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
             };
             let fields = match &binding.access {
                 FirstSendAccess::CanSend(_, Some(turn)) => {
-                    14 + usize::from(turn.interactive_approvals)
+                    14 + usize::from(turn.approval_mode.is_some())
                 }
                 FirstSendAccess::CanSend(_, None) => 13,
                 _ => 10,
@@ -430,8 +430,8 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
                     r.str("policyDisclosure", &policy.disclosure);
                     if let Some(turn) = turn {
                         r.num("nextTurn", turn.number as f64);
-                        if turn.interactive_approvals {
-                            r.bool("interactiveApprovals", true);
+                        if let Some(mode) = turn.approval_mode {
+                            r.str("approvalMode", mode.as_str());
                         }
                     }
                 }
@@ -632,7 +632,7 @@ mod tests {
         };
         assert_eq!(turn.number, 2);
         assert!(turn.multi_turn);
-        assert!(!turn.interactive_approvals);
+        assert!(turn.approval_mode.is_none());
         assert_eq!(policy.id, "codex.text-only");
         for (key, value) in [
             ("nextTurn", json!(0)),

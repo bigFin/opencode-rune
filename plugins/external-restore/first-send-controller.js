@@ -1,4 +1,4 @@
-const { captureBinding, sameBinding, bindingPolicy, samePolicy, validDraft } = require("./first-send-api");
+const { captureBinding, sameBinding, bindingPolicy, samePolicy, validDraft, hasRejectEffectApprovals } = require("./first-send-api");
 const { stepV2, transportBinding, matchesAttempt } = require("./first-send-v2");
 
 const CLOSED = Object.freeze({ phase: "closed" });
@@ -269,7 +269,7 @@ function createFirstSendController(hooks) {
             const destination = v2 ? transportBinding(source) : binding;
             if (type === "confirm") {
                 const submission = hooks.transport.confirm(destination, effect.text, effect.review);
-                if (effect.review.approvalToken && current(source)) {
+                if (hasRejectEffectApprovals(destination) && effect.review.approvalToken && current(source)) {
                     approval = { destination, attemptID: attempt.attemptID, token: effect.review.approvalToken,
                         card: null, replied: new Set(), timer: null };
                     schedulePoll(source, approval);

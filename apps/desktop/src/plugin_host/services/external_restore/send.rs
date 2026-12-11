@@ -41,7 +41,20 @@ pub(super) enum FirstSendAccess {
 pub(super) struct NextTurn {
     pub(super) number: u64,
     pub(super) multi_turn: bool,
-    pub(super) interactive_approvals: bool,
+    pub(super) approval_mode: Option<ApprovalMode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ApprovalMode {
+    RejectEffectV1,
+}
+
+impl ApprovalMode {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::RejectEffectV1 => "reject-effect-v1",
+        }
+    }
 }
 
 impl FirstSendAccess {
@@ -57,9 +70,14 @@ impl FirstSendAccess {
                 FirstSendProtocol::V2 => Some(NextTurn {
                     number: turn_number(&capability["nextTurn"])?,
                     multi_turn: capability["multiTurn"].as_bool()?,
-                    interactive_approvals: match capability.get("interactiveApprovals") {
-                        None => false,
-                        Some(Value::Bool(true)) if approvals_advertised => true,
+                    approval_mode: match capability.get("approvalMode") {
+                        None => None,
+                        Some(mode)
+                            if approvals_advertised
+                                && mode.as_str() == Some(ApprovalMode::RejectEffectV1.as_str()) =>
+                        {
+                            Some(ApprovalMode::RejectEffectV1)
+                        }
                         _ => return None,
                     },
                 }),
@@ -185,7 +203,7 @@ impl FirstSendPolicy {
     fn from_capability(protocol: FirstSendProtocol, value: &Value) -> Option<Self> {
         let value = value.as_object()?;
         let fields = if protocol == FirstSendProtocol::V2 {
-            4 + usize::from(value.contains_key("interactiveApprovals"))
+            4 + usize::from(value.contains_key("approvalMode"))
         } else {
             2
         };
@@ -273,7 +291,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn v2_interactive_grant_requires_both_correct_approval_posts_and_literal_true() {
+    fn v2_approval_mode_requires_both_correct_approval_posts_and_known_mode() {
         use FirstSendProtocol::V2;
         let mut doc = super::super::tests::restore_doc();
         for (segment, op) in [
@@ -286,7 +304,7 @@ mod tests {
         ] {
             doc["paths"][format!("{}{segment}", V2.root())] = json!({ "post": { "operationId": format!("experimental.externalSession.send{op}") } });
         }
-        let mut cap = json!({ "canSend": true, "nextTurn": 1, "multiTurn": true, "interactiveApprovals": true,
+        let mut cap = json!({ "canSend": true, "nextTurn": 1, "multiTurn": true, "approvalMode": "reject-effect-v1",
             "policy": { "id": "codex.interactive", "revision": "a".repeat(64), "disclosure": "Operator policy." } });
         let qualify = |doc: &Value, cap: &Value| {
             FirstSendAccess::qualify(V2, cap, send_approvals_contract(doc), || {
@@ -295,7 +313,8 @@ mod tests {
         };
         assert!(send_approvals_contract(&doc));
         assert!(
-            matches!(qualify(&doc, &cap), Some(FirstSendAccess::CanSend(_, Some(turn))) if turn.interactive_approvals)
+            matches!(qualify(&doc, &cap), Some(FirstSendAccess::CanSend(_, Some(turn)))
+                if turn.approval_mode.map(ApprovalMode::as_str) == Some("reject-effect-v1"))
         );
         for segment in ["approval-pending", "approval-reply"] {
             let mut partial = doc.clone();
@@ -307,13 +326,20 @@ mod tests {
             partial["paths"][path] = json!({ "post": { "operationId": "wrong" } });
             assert!(qualify(&partial, &cap).is_none());
         }
-        for invalid in [json!(false), json!("true"), Value::Null] {
-            cap["interactiveApprovals"] = invalid;
+        for invalid in [json!(true), json!("reject-effect-v2"), Value::Null] {
+            cap["approvalMode"] = invalid;
             assert!(qualify(&doc, &cap).is_none());
         }
+        cap["approvalMode"] = json!("reject-effect-v1");
         cap["interactiveApprovals"] = json!(true);
-        cap["extra"] = json!(true);
         assert!(qualify(&doc, &cap).is_none());
+        cap.as_object_mut().unwrap().remove("approvalMode");
+        assert!(qualify(&doc, &cap).is_none());
+        cap.as_object_mut().unwrap().remove("interactiveApprovals");
+        assert!(
+            matches!(qualify(&doc, &cap), Some(FirstSendAccess::CanSend(_, Some(turn)))
+            if turn.approval_mode.is_none())
+        );
     }
 
     #[test]

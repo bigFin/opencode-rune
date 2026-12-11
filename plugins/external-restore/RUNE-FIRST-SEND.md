@@ -35,8 +35,11 @@ canSend}` with `policyId`, `policyRevision`, and `policyDisclosure` only when
 `canSend` is true. A missing `protocolVersion` means v1 (`first-send-*`). Rune
 prefers v2 (`send-*`) when the server advertises it. The native binding also
 provides `multiTurn` and, for a positive v2 capability, `nextTurn`.
-`interactiveApprovals: true` is present only for a live v2 operator grant
-whose capability and OpenAPI document both advertise interactive approvals.
+`approvalMode: "reject-effect-v1"` is present only for a live v2 operator grant
+whose capability names that mode and whose OpenAPI document advertises both
+`send-approval-pending` and `send-approval-reply`. Rune refuses unknown modes
+and the old `interactiveApprovals` field. A fresh capability must agree with
+the native binding about the mode before Rune offers a draft.
 `server` is Rune's explicit live server key. Keep the opaque
 IDs exact. `stamp` must change when the route or connection changes, including
 when a connection is replaced under the same key or when switching away and
@@ -72,15 +75,21 @@ ordinary dock stays read-only, including for direct opens.
   V2 also sends the review's attempt ID and turn. The dialog consumes the
   active review locally before dispatch; it cannot reuse
   expired reviews, stale actions, or tokens this window has already shown.
-- With negotiated v2 interactive approvals, the review returns a separate
-  token that **Send once** echoes. While Rune awaits that send, it checks for
-  a command approval on the same binding. The dialog shows the complete
-  command, working directory, and any reason as plain text. Focus goes to
-  **Deny** by default. **Allow once** permits only the displayed request;
-  neither choice is retried, even if the response is lost. Closing the dialog
-  or leaving the guarded route discards the token and stops polling without
-  deciding the request or stopping the turn. Rune does not log or save the
-  token or command approval details. V1 and non-interactive v2 do not poll.
+- With `approvalMode: "reject-effect-v1"`, Rune sends the mode with the review
+  request and requires a separate approval token that **Send once** echoes.
+  While Rune awaits that send, it checks for a command approval on the same
+  binding. The dialog shows the complete command, working directory, and any
+  reason as plain text. A request must specify `rejectEffect`: `decline`
+  focuses **Deny** and refuses only that command; `cancel` focuses **Deny and
+  stop turn** and stops the turn in the external harness. Neither undoes prior
+  work. **Allow once** runs only the displayed command and grants no future
+  permission. Neither choice is retried, even if the response is lost. A
+  cancelled acknowledgement can permit **Compose next message** if the server
+  allows another turn and the next slot is verified. Closing the dialog,
+  leaving the guarded route, or losing the server connection discards the
+  token and stops polling without deciding the request or stopping the turn.
+  Rune does not log or save the token or command approval details. V1 and v2
+  without the approval mode do not poll.
 - A typed busy refusal is pre-dispatch. Read status after the writer releases,
   then deliberately prepare a fresh review. If a policy changed or could not
   be verified, the old proof cannot be reused, even after a status read.
