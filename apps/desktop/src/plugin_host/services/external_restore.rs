@@ -8,6 +8,7 @@ use opencode_kit::client::Server;
 use opencode_kit::model::{ComposerAccess, SessionProjection, SessionReadMarker};
 use opencode_kit::servers::ServerKey;
 use rune::{Tracked, Tx};
+use serde_json::Value;
 
 use super::{
     Data, HostCtx, JsResult, Val, arg_opt_str, arg_str, async_method, method, record, with_app,
@@ -19,7 +20,7 @@ use crate::{App, Source, servers::runtime};
 pub(super) const PLUGIN: &str = "external-restore";
 const DIALOG: &str = "picker";
 const DEADLINE: Duration = Duration::from_secs(5);
-const FIRST_SEND_ADAPTER: &str = "fixture-first-send";
+const FIXTURE_ADAPTER: &str = "fixture-first-send";
 const FIRST_SEND_ROOT: &str = "/api/experimental/external-session/first-send-";
 const FIRST_SEND_COMMAND: &str = "external-restore.first-send";
 static FIRST_SEND: Slot<Option<FirstSendBinding>> = Slot::new();
@@ -43,9 +44,53 @@ struct FirstSendBinding {
     scope: Scope,
     local: String,
     external: String,
+    adapter: String,
     vm: u64,
     nonce: String,
-    policy: Option<FirstSendPolicy>,
+    access: FirstSendAccess,
+}
+
+#[derive(Clone)]
+enum FirstSendAccess {
+    Pending,
+    CanSend(FirstSendPolicy),
+    StatusOnly,
+}
+
+impl FirstSendAccess {
+    fn qualify(capability: &Value, read_status: impl FnOnce() -> Option<Value>) -> Option<Self> {
+        if let Some(policy) = FirstSendPolicy::from_capability(capability) {
+            return Some(Self::CanSend(policy));
+        }
+        let denied = capability.as_object()?.len() == 1 && capability["canSend"] == false;
+        if denied && read_status().is_some_and(|receipt| inspectable_receipt(&receipt)) {
+            return Some(Self::StatusOnly);
+        }
+        None
+    }
+
+    fn can_send(&self) -> bool {
+        matches!(self, Self::CanSend(_))
+    }
+}
+
+// Match the strict wire shapes the dialog understands. A negative status is
+// not an attempt or reservation, so it doesn't qualify a status-only binding.
+fn inspectable_receipt(value: &Value) -> bool {
+    let Some(fields) = value.as_object() else {
+        return false;
+    };
+    match (value["status"].as_str(), fields.len()) {
+        (Some("reserved" | "unknown"), 1) => true,
+        (Some("acknowledged"), 2) => matches!(
+            value["stopReason"].as_str(),
+            Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled")
+        ),
+        (Some("prior-attempt"), 2) => {
+            matches!(value["outcome"].as_str(), Some("acknowledged" | "unknown"))
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone)]
@@ -56,7 +101,7 @@ struct FirstSendPolicy {
 }
 
 impl FirstSendPolicy {
-    fn from_capability(value: &serde_json::Value) -> Option<Self> {
+    fn from_capability(value: &Value) -> Option<Self> {
         let value = value.as_object()?;
         if value.len() != 2 || value.get("canSend")?.as_bool() != Some(true) {
             return None;
@@ -68,9 +113,7 @@ impl FirstSendPolicy {
         let id = policy.get("id")?.as_str()?;
         let revision = policy.get("revision")?.as_str()?;
         let disclosure = policy.get("disclosure")?.as_str()?;
-        if id.len() > 64
-            || !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        if !valid_identifier(id, 64)
             || revision.len() != 64
             || !revision.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             || disclosure.trim().is_empty()
@@ -87,30 +130,111 @@ impl FirstSendPolicy {
         {
             return None;
         }
-        Some(Self { id: id.into(), revision: revision.into(), disclosure: disclosure.into() })
+        Some(Self {
+            id: id.into(),
+            revision: revision.into(),
+            disclosure: disclosure.into(),
+        })
     }
 }
 
 /// The proof belongs to one actual navigation, not to a `Tracked` write. A
 /// mechanical reopen of the same visible route may rewrite that cell.
 pub(crate) fn forget_first_send(app: &mut App) {
-    if fixture_enabled() && app.kernel.slots.untracked(&FIRST_SEND).is_some() {
+    if app.kernel.slots.untracked(&FIRST_SEND).is_some() {
         *app.kernel.slots.get_mut(&FIRST_SEND) = None;
     }
 }
 
-fn fixture_enabled() -> bool {
-    opted_in() && crate::harness_writes() && crate::flag("--external-first-send-fixture")
+#[derive(Clone, Copy)]
+struct FirstSendOptIn {
+    fixture: bool,
+    operator: bool,
 }
 
-fn fixture_server(server: &Server) -> bool {
+impl FirstSendOptIn {
+    fn current() -> Self {
+        Self::from_flags(
+            opted_in(),
+            crate::flag("--external-first-send-fixture"),
+            crate::flag("--external-first-send"),
+            crate::harness_writes(),
+            crate::attended(),
+        )
+    }
+
+    fn from_flags(
+        restore: bool,
+        fixture: bool,
+        operator: bool,
+        writes: bool,
+        attended: bool,
+    ) -> Self {
+        Self {
+            fixture: restore && fixture && writes,
+            operator: restore && operator && attended,
+        }
+    }
+
+    fn enabled(self) -> bool {
+        self.fixture || self.operator
+    }
+
+    fn allows(self, server: &Server, adapter: &str, explicit_base: Option<&str>) -> bool {
+        valid_identifier(adapter, 256)
+            && ((self.operator && operator_server(server))
+                || (self.fixture
+                    && adapter == FIXTURE_ADAPTER
+                    && fixture_server(server, explicit_base)))
+    }
+}
+
+fn valid_identifier(id: &str, max: usize) -> bool {
+    id.len() <= max
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn fixture_server(server: &Server, explicit_base: Option<&str>) -> bool {
     let Some(raw) = server.base.strip_prefix("http://127.0.0.1:") else {
         return false;
     };
     raw.parse::<u16>()
         .is_ok_and(|port| port > 0 && raw == port.to_string())
-        && crate::arg("--server").as_deref() == Some(server.base.as_str())
+        && explicit_base == Some(server.base.as_str())
         && server.auth_header().is_none()
+}
+
+fn operator_server(server: &Server) -> bool {
+    // Use the HTTP client's URL parser, rather than inferring the destination
+    // from the spelling of a prefix. Server supplies auth and forbids redirects.
+    let Ok(uri) = server.base.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    if authority.as_str().contains('@') || uri.query().is_some() || server.base.contains('#') {
+        return false;
+    }
+    match uri.scheme_str() {
+        Some("https") => true,
+        Some("http") => {
+            let host = authority.host();
+            let ip = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host);
+            server.auth_header().is_none()
+                || host.eq_ignore_ascii_case("localhost")
+                || ip
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|addr| addr.is_loopback())
+        }
+        _ => false,
+    }
 }
 
 impl FirstSendBinding {
@@ -119,8 +243,7 @@ impl FirstSendBinding {
             return false;
         };
         let scope = &self.scope;
-        fixture_enabled()
-            && fixture_server(server)
+        first_send_allowed(server, &self.adapter)
             && runtime::active(app) == &scope.key
             && !runtime::signed_out(&scope.key)
             && !crate::reconnect::down(app)
@@ -137,7 +260,15 @@ impl FirstSendBinding {
     }
 }
 
-fn first_send_contract(doc: &serde_json::Value) -> bool {
+fn first_send_allowed(server: &Server, adapter: &str) -> bool {
+    let opt_in = FirstSendOptIn::current();
+    let explicit_base = (opt_in.fixture && adapter == FIXTURE_ADAPTER)
+        .then(|| crate::arg("--server"))
+        .flatten();
+    opt_in.allows(server, adapter, explicit_base.as_deref())
+}
+
+fn first_send_contract(doc: &Value) -> bool {
     SessionProjection::supports_external_restore(doc)
         && [
             ("capability", "firstSendCapability"),
@@ -152,23 +283,7 @@ fn first_send_contract(doc: &serde_json::Value) -> bool {
         })
 }
 
-fn qualify_first_send(
-    app: &mut App,
-    scope: Scope,
-    local: String,
-    external: String,
-    server: Server,
-    vm: u64,
-    nonce: String,
-) {
-    let binding = FirstSendBinding {
-        scope,
-        local,
-        external,
-        vm,
-        nonce,
-        policy: None,
-    };
+fn qualify_first_send(app: &mut App, binding: FirstSendBinding, server: Server) {
     if !binding.is_current(app) {
         return;
     }
@@ -181,22 +296,23 @@ fn qualify_first_send(
         {
             return;
         }
-        let path = format!(
-            "{FIRST_SEND_ROOT}capability?directory={}",
-            super::js::encode_uri(&binding.scope.directory)
-        );
-        let body = serde_json::json!({
-            "sessionID": binding.local, "adapterID": FIRST_SEND_ADAPTER, "externalSessionID": binding.external
-        });
-        let policy = server
-            .plugin_request("POST", &path, Some(body), None, &[], Some(DEADLINE))
-            .ok()
-            .and_then(|(status, json, _)| match (status, json) {
-                (200, Some(value)) => FirstSendPolicy::from_capability(&value),
-                _ => None,
+        let directory = super::js::encode_uri(&binding.scope.directory);
+        let read = |operation| {
+            let path = format!("{FIRST_SEND_ROOT}{operation}?directory={directory}");
+            let body = serde_json::json!({
+                "sessionID": &binding.local, "adapterID": &binding.adapter, "externalSessionID": &binding.external
             });
+            let (status, json, _) = server
+                .plugin_request("POST", &path, Some(body), None, &[], Some(DEADLINE))
+                .ok()?;
+            (status == 200).then_some(json).flatten()
+        };
+        let Some(access) = read("capability")
+            .and_then(|capability| FirstSendAccess::qualify(&capability, || read("status")))
+        else {
+            return;
+        };
         deliver(Box::new(move |app, tx| {
-            let Some(policy) = policy else { return };
             if binding.is_current(app)
                 && app
                     .kernel
@@ -206,32 +322,38 @@ fn qualify_first_send(
                     .is_some_and(|slot| slot.nonce == binding.nonce)
             {
                 if let Some(slot) = app.kernel.slots.get_mut(&FIRST_SEND) {
-                    slot.policy = Some(policy);
+                    slot.access = access;
                 }
                 tx.instant();
-                eprintln!("first-send fixture: exact binding ready");
             }
         }));
     });
 }
 
 fn first_send_binding(app: &App) -> Option<&FirstSendBinding> {
-    if !fixture_enabled() {
+    if !FirstSendOptIn::current().enabled() {
         return None;
     }
     app.kernel
         .slots
         .get(&FIRST_SEND)
         .as_ref()
-        .filter(|binding| binding.policy.is_some() && binding.is_current(app))
+        .filter(|binding| {
+            !matches!(binding.access, FirstSendAccess::Pending) && binding.is_current(app)
+        })
 }
 
-pub(crate) fn offers_first_send(app: &App) -> bool {
-    first_send_binding(app).is_some()
+pub(crate) fn first_send_label(app: &App) -> Option<&'static str> {
+    let binding = first_send_binding(app)?;
+    Some(if binding.access.can_send() {
+        "Review first external message"
+    } else {
+        "View first-send status"
+    })
 }
 
 pub(crate) fn open_first_send(app: &mut App, tx: &mut Tx) {
-    if offers_first_send(app)
+    if first_send_binding(app).is_some()
         && app
             .plugins
             .listed()
@@ -356,8 +478,11 @@ fn commit(
 
 pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<()> {
     method(ctx, obj, "Enabled", |_, _| Ok(Val::bool(opted_in())));
+    method(ctx, obj, "FirstSendEnabled", move |_, _| {
+        Ok(Val::bool(bundled && FirstSendOptIn::current().enabled()))
+    });
     method(ctx, obj, "FirstSendFixtureEnabled", move |_, _| {
-        Ok(Val::bool(bundled && fixture_enabled()))
+        Ok(Val::bool(bundled && FirstSendOptIn::current().fixture))
     });
     method(ctx, obj, "FirstSendBinding", move |ctx, _| {
         with_app("ExternalRestore.FirstSendBinding", |app| {
@@ -368,19 +493,25 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
             else {
                 return Ok(Val::NULL);
             };
-            let Some(policy) = &binding.policy else { return Ok(Val::NULL) };
-            Ok(record(ctx, 10, |r| {
-                r.str("server", &super::session::server_id(&binding.scope.key));
-                r.str("directory", &binding.scope.directory);
-                r.str("projectId", &binding.scope.project);
-                r.str("sessionId", &binding.local);
-                r.str("adapterId", FIRST_SEND_ADAPTER);
-                r.str("externalId", &binding.external);
-                r.str("stamp", &binding.nonce);
-                r.str("policyId", &policy.id);
-                r.str("policyRevision", &policy.revision);
-                r.str("policyDisclosure", &policy.disclosure);
-            }))
+            Ok(record(
+                ctx,
+                if binding.access.can_send() { 11 } else { 8 },
+                |r| {
+                    r.str("server", &super::session::server_id(&binding.scope.key));
+                    r.str("directory", &binding.scope.directory);
+                    r.str("projectId", &binding.scope.project);
+                    r.str("sessionId", &binding.local);
+                    r.str("adapterId", &binding.adapter);
+                    r.str("externalId", &binding.external);
+                    r.str("stamp", &binding.nonce);
+                    r.bool("canSend", binding.access.can_send());
+                    if let FirstSendAccess::CanSend(policy) = &binding.access {
+                        r.str("policyId", &policy.id);
+                        r.str("policyRevision", &policy.revision);
+                        r.str("policyDisclosure", &policy.disclosure);
+                    }
+                },
+            ))
         })
     });
     method(ctx, obj, "Eligible", |_, _| {
@@ -453,14 +584,9 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
         })
         .flatten();
         if let Some((scope, server, deliver)) = origin {
+            let adapter = adapter.filter(|adapter| bundled && first_send_allowed(&server, adapter));
             let external = external.filter(|external| {
-                bundled
-                    && fixture_enabled()
-                    && fixture_server(&server)
-                    && adapter.as_deref() == Some(FIRST_SEND_ADAPTER)
-                    && !external.trim().is_empty()
-                    && external.len() <= 4096
-                    && external != &id
+                !external.trim().is_empty() && external.len() <= 4096 && external != &id
             });
             tasks::run(move || {
                 let verified = server.read_session_access(&id).is_ok_and(|json| {
@@ -475,8 +601,20 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
                     let committed = commit(app, tx, &scope, &nonce, &id, verified, bundled);
                     if committed {
                         forget_first_send(app);
-                        if let Some(external) = external {
-                            qualify_first_send(app, scope, id, external, server, vm, nonce);
+                        if let (Some(adapter), Some(external)) = (adapter, external) {
+                            qualify_first_send(
+                                app,
+                                FirstSendBinding {
+                                    scope,
+                                    local: id,
+                                    external,
+                                    adapter,
+                                    vm,
+                                    nonce,
+                                    access: FirstSendAccess::Pending,
+                                },
+                                server,
+                            );
                         }
                     }
                     done.complete(Data::Bool(committed));
@@ -487,4 +625,174 @@ pub(super) fn build(ctx: &mut HostCtx<'_>, obj: Val, bundled: bool) -> JsResult<
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FirstSendAccess, FirstSendOptIn, FirstSendPolicy, Server, operator_server, valid_identifier,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn positive_capability_requires_exact_safe_policy() {
+        let policy = json!({ "id": "codex.text-only", "revision": "a".repeat(64), "disclosure": "Server policy." });
+        let signed = json!({ "canSend": true, "policy": policy });
+        let parsed = FirstSendPolicy::from_capability(&signed).unwrap();
+        assert_eq!(parsed.id, "codex.text-only");
+        assert_eq!(parsed.revision, "a".repeat(64));
+        assert_eq!(parsed.disclosure, "Server policy.");
+        assert!(matches!(
+            FirstSendAccess::qualify(&signed, || panic!("positive needs no status")),
+            Some(FirstSendAccess::CanSend(_))
+        ));
+        for (key, value) in [
+            ("id", json!(".invalid")),
+            ("revision", json!("A".repeat(64))),
+            ("disclosure", json!("Bad\u{202e}policy")),
+            ("disclosure", json!("🦉".repeat(257))),
+            ("extra", json!(true)),
+        ] {
+            let mut reply = signed.clone();
+            reply["policy"][key] = value;
+            assert!(
+                FirstSendAccess::qualify(&reply, || panic!("malformed positive isn't a denial"))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn exact_denial_exposes_only_inspectable_receipts() {
+        let denied = json!({ "canSend": false });
+        for receipt in [
+            json!({ "status": "unknown" }),
+            json!({ "status": "reserved" }),
+            json!({ "status": "prior-attempt", "outcome": "unknown" }),
+            json!({ "status": "acknowledged", "stopReason": "end_turn" }),
+        ] {
+            assert!(matches!(
+                FirstSendAccess::qualify(&denied, || Some(receipt)),
+                Some(FirstSendAccess::StatusOnly)
+            ));
+        }
+        for receipt in [
+            json!({ "status": "not-started" }),
+            json!({ "status": "not-attempted" }),
+            json!({ "status": "acknowledged" }),
+            json!({ "status": "acknowledged", "stopReason": "other" }),
+            json!({ "status": "prior-attempt", "outcome": "reserved" }),
+            json!({ "status": "reserved", "extra": true }),
+            json!(["unknown"]),
+        ] {
+            assert!(FirstSendAccess::qualify(&denied, || Some(receipt)).is_none());
+        }
+        assert!(FirstSendAccess::qualify(&denied, || None).is_none());
+        for invalid in [
+            json!({ "canSend": false, "policy": null }),
+            json!({"canSend": "false"}),
+            json!({}),
+        ] {
+            assert!(FirstSendAccess::qualify(&invalid, || panic!("not an exact denial")).is_none());
+        }
+    }
+
+    #[test]
+    fn adapter_id_is_exact_ascii_and_bounded() {
+        for id in [
+            "codex-acp",
+            "fixture-first-send",
+            "A1.b_c-2",
+            &"z".repeat(256),
+        ] {
+            assert!(valid_identifier(id, 256));
+        }
+        for id in [
+            "",
+            "codex-acp\n",
+            " codex-acp",
+            "_codex",
+            "codex/acp",
+            "codéx",
+            &"z".repeat(257),
+        ] {
+            assert!(!valid_identifier(id, 256));
+        }
+    }
+
+    #[test]
+    fn authenticated_operator_requires_tls_or_loopback() {
+        for base in [
+            "https://server.example",
+            "http://127.0.0.1:3131",
+            "http://[::1]:3131",
+            "http://localhost:3131",
+        ] {
+            assert!(
+                operator_server(&Server::anonymous(base).with_password("synthetic")),
+                "{base}"
+            );
+        }
+        for base in [
+            "http://server.example",
+            "http://localhost.example:3131",
+            "http://127.0.0.1@server.example",
+            "http://server.example/localhost",
+            "http://127.0.0.1\\@server.example",
+            "ftp://localhost",
+            "//localhost",
+        ] {
+            assert!(
+                !operator_server(&Server::anonymous(base).with_password("synthetic")),
+                "{base}"
+            );
+        }
+        assert!(operator_server(&Server::anonymous("http://server.example")));
+    }
+
+    #[test]
+    fn fixture_and_operator_have_separate_explicit_gates() {
+        for flags in [
+            (false, true, true, true, true),
+            (true, false, false, true, true),
+            (true, true, false, false, true),
+            (true, true, true, false, false),
+        ] {
+            assert!(
+                !FirstSendOptIn::from_flags(flags.0, flags.1, flags.2, flags.3, flags.4).enabled()
+            );
+        }
+        let operator = FirstSendOptIn::from_flags(true, false, true, false, true);
+        let fixture = FirstSendOptIn::from_flags(true, true, false, true, true);
+        let base = "http://127.0.0.1:3131";
+        let local = Server::anonymous(base);
+        assert!(operator.operator && !operator.fixture);
+        assert!(operator.allows(
+            &Server::anonymous("https://server.example"),
+            "codex-acp",
+            None
+        ));
+        assert!(fixture.fixture && !fixture.operator);
+        assert!(fixture.allows(&local, "fixture-first-send", Some(base)));
+        assert!(!fixture.allows(&local, "codex-acp", Some(base)));
+        assert!(!fixture.allows(&local, "fixture-first-send", None));
+        assert!(!fixture.allows(&local, "fixture-first-send", Some("http://127.0.0.1:3131/")));
+        assert!(!fixture.allows(
+            &local.with_password("synthetic"),
+            "fixture-first-send",
+            Some(base)
+        ));
+        for base in [
+            "http://127.0.0.1:03131",
+            "http://127.0.0.1:0",
+            "http://localhost:3131",
+            "http://[::1]:3131",
+            "https://127.0.0.1:3131",
+        ] {
+            assert!(
+                !fixture.allows(&Server::anonymous(base), "fixture-first-send", Some(base)),
+                "{base}"
+            );
+        }
+    }
 }

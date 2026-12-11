@@ -1,7 +1,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createFirstSendTransport, validDraft, samePolicy } = require("./first-send-api");
-const { registerFirstSendFixture } = require("./first-send-dialog");
+const { registerFirstSend, registerFirstSendFixture } = require("./first-send-dialog");
+const { registerNativeExternalRestore } = require("./dialog");
 
 const POLICY = Object.freeze({
     id: "fixture.text-only", revision: "a".repeat(64),
@@ -13,6 +14,9 @@ const BINDING = Object.freeze({
     stamp: "route-1", harnessLabel: "Recording harness",
     policyId: POLICY.id, policyRevision: POLICY.revision, policyDisclosure: POLICY.disclosure,
 });
+const CODEX = Object.freeze({ ...BINDING, adapterId: "codex-acp", canSend: true });
+const { policyId, policyRevision, policyDisclosure, ...codexDestination } = CODEX;
+const CODEX_STATUS = Object.freeze({ ...codexDestination, canSend: false, sessionId: "ses_reopened", stamp: "route-2" });
 const TEXT = "  Line one 👋\n\nLine two\t\u202e \n";
 const TYPES = {
     capability: "capability", status: "status", prepare: "review", confirm: "confirm",
@@ -53,7 +57,8 @@ function spyServer(record, handler) {
             const operation = path.match(/\/first-send-([a-z]+)\?/)[1];
             record.push({
                 operation, method, path, server: options.server, timeout: options.timeout,
-                shape: Object.keys(body).sort().join(","),
+                shape: Object.keys(body).sort().join(","), destination: body.adapterID === "codex-acp" ?
+                    [body.sessionID, body.adapterID, body.externalSessionID] : undefined,
                 matches: body.sessionID === BINDING.sessionId && body.adapterID === BINDING.adapterId &&
                     body.externalSessionID === BINDING.externalId,
                 draftMatches: body.text === TEXT,
@@ -64,7 +69,7 @@ function spyServer(record, handler) {
         },
     };
 }
-function fixture(t, configure) {
+function fixture(t, configure, operator = false) {
     t.mock.method(Date, "now", () => 1000);
     const record = [];
     const modal = new Map();
@@ -75,7 +80,10 @@ function fixture(t, configure) {
         enabled: true, binding: BINDING, modal: null, text: "", nextReview: 1,
     };
     const Dialog = {
-        Open: (id) => { uiState.modal = id; },
+        Open: (id) => {
+            if (uiState.deferOpen) uiState.pendingModal = id;
+            else uiState.modal = id;
+        },
         Close: () => { uiState.modal = null; },
         IsOpen: (id) => uiState.modal === id,
         AnyOpen: () => uiState.modal != null,
@@ -99,7 +107,7 @@ function fixture(t, configure) {
         AddDialog: (spec) => modal.set(spec.id, spec),
     };
     const hooks = {
-        fixtureEnabled: () => uiState.enabled,
+        [operator ? "enabled" : "fixtureEnabled"]: () => uiState.enabled,
         readBinding: () => uiState.binding,
         bindingChanged: changed,
     };
@@ -107,7 +115,7 @@ function fixture(t, configure) {
     const oldTask = globalThis.task;
     globalThis.task = { spawn: (fn) => { jobList.push(fn()); } };
     t.after(() => { globalThis.task = oldTask; });
-    const entry = registerFirstSendFixture(ctx, hooks, ui());
+    const entry = (operator ? registerFirstSend : registerFirstSendFixture)(ctx, hooks, ui());
     return {
         entry, record, modal, uiState, responses,
         edit: (text) => { editor.SetText(text); editor.Changed.Fire(); },
@@ -178,6 +186,29 @@ test("fixture opt-in and verified route are required; registering does not open 
     assert.equal(off.entry, null);
     assert.equal(off.modal.size, 0);
     assert.deepEqual(off.ops(), []);
+});
+
+test("bundled restore registers first send only from native opt-in, including older fixture hosts", () => {
+    for (const [restore, operator, fixtureMode, expected] of [
+        [false, true, true, false], [true, false, false, false], [true, true, false, true],
+        [true, undefined, true, true], [true, undefined, false, false],
+    ]) {
+        const commands = [];
+        const signals = { Changed: signal(), RoutedChanged: signal() };
+        const native = { Enabled: () => restore, FirstSendFixtureEnabled: () => fixtureMode };
+        if (operator !== undefined) native.FirstSendEnabled = () => operator;
+        const services = {
+            ExternalRestore: native, Servers: signals, Sessions: signals, Tabs: signals,
+            Dialog: {}, Server: {}, Composer: {},
+        };
+        registerNativeExternalRestore({
+            GetService: (name) => services[name], CreateSignal: signal,
+            CreateEditor: () => ({ Changed: signal() }), AddDialog: () => {},
+            AddCommand: ({ id }) => commands.push(id),
+        }, ui());
+        assert.equal(commands.includes("first-send"), expected);
+        assert.equal(commands.includes("open"), restore);
+    }
 });
 
 test("only an explicit action opens the dialog on the currently verified route", async (t) => {
@@ -329,6 +360,86 @@ test("a lost reply triggers only a separate status read, and negative or unavail
     await f.press(asKey("status"));
     assert.match(f.content(), /acknowledged.*does not certify task success/);
     assert.equal(f.ops().filter((op) => op === "confirm").length, 1);
+});
+
+test("codex-acp reopen after a dropped confirmation inspects status without a second send", async (t) => {
+    const f = fixture(t, (config) => { config.binding = CODEX; }, true);
+    await f.open();
+    f.edit(TEXT);
+    await f.press(asKey("prepare"));
+    assert.match(f.content(), /Adapter: "codex-acp"/);
+    const staleSend = f.props(asKey("confirm")).onPress;
+    f.responses.confirm = () => { throw new Error("synthetic lost confirm response"); };
+    await f.press(asKey("confirm"));
+    assert.match(f.content(), /wasn’t resent/);
+    await f.press(asKey("close"));
+    f.scope(CODEX_STATUS);
+    f.responses.capability = () => ok({ canSend: false });
+    f.responses.status = () => done("reserved");
+    await f.open();
+    assert.match(f.content(), /reserved.*check for a receipt/);
+    assert.equal(f.props(asKey("status")).text, "Read first-send status");
+    for (const [reply, text] of [
+        [done("unknown"), /may have received/], [ack(), /acknowledged the first send \(end_turn\)/],
+        [ok({ status: "prior-attempt", outcome: "acknowledged" }), /acknowledged an earlier wrapper/],
+        [done("not-attempted"), /released without an attempt/],
+    ]) {
+        f.responses.status = () => reply;
+        await f.press(asKey("status"));
+        assert.match(f.content(), text);
+        for (const key of ["editor", "prepare", "confirm"]) assert.equal(f.props(asKey(key)), undefined);
+    }
+    staleSend();
+    await f.flush();
+    assert.deepEqual(f.ops(), ["capability", "status", "review", "confirm", "status", ...Array(5).fill("status")]);
+    assert.ok(f.record.every((row, index) => row.server === CODEX.server &&
+        row.destination[0] === (index < 5 ? CODEX.sessionId : CODEX_STATUS.sessionId) &&
+        row.destination[1] === CODEX.adapterId && row.destination[2] === CODEX.externalId));
+    assert.ok(f.record.slice(5).every((row) => row.shape === "adapterID,externalSessionID,sessionID"));
+});
+
+test("a replacement controller can read the codex-acp receipt but transport refuses writes on its status-only binding", async (t) => {
+    const held = wait();
+    const fresh = fixture(t, (config, responses) => {
+        config.binding = CODEX_STATUS;
+        config.deferOpen = true;
+        responses.status = () => held.promise;
+    }, true);
+    const opening = fresh.open();
+    assert.equal(fresh.stage(), null);
+    assert.deepEqual(fresh.ops(), ["status"]);
+    // Dialog.Open applies after the command yields, like the native dialog host.
+    fresh.uiState.modal = fresh.uiState.pendingModal;
+    held.resolve(ok({ status: "prior-attempt", outcome: "unknown" }));
+    await opening;
+    assert.match(fresh.content(), /outcome is unknown.*Do not resend/);
+    for (const key of ["editor", "prepare", "confirm"]) assert.equal(fresh.props(asKey(key)), undefined);
+    assert.deepEqual(fresh.ops(), ["status"]);
+
+    const record = [];
+    const api = createFirstSendTransport(spyServer(record, () => ack()));
+    assert.equal(await api.review(CODEX_STATUS, TEXT), null);
+    assert.equal(await api.confirm(CODEX_STATUS, TEXT, reviewReply(1).json), null);
+    for (const adapterId of ["", "-codex", "codex-acp ", "codex-acp\n", "codéx-acp", "x".repeat(257)]) {
+        assert.equal(await api.status({ ...CODEX_STATUS, adapterId }), null);
+    }
+    assert.deepEqual(record, []);
+});
+
+test("a status-only receipt from a replaced connection is discarded", async (t) => {
+    const held = wait();
+    const f = fixture(t, (config, responses) => {
+        config.binding = CODEX_STATUS;
+        responses.status = () => held.promise;
+    }, true);
+    const opening = f.open();
+    f.scope({ ...CODEX_STATUS, stamp: "new-connection", server: "different-server" });
+    held.resolve(ack());
+    await opening;
+    assert.match(f.content(), /guarded session or connection changed/);
+    assert.doesNotMatch(f.content(), /acknowledged/);
+    assert.equal(f.props(asKey("status")), undefined);
+    assert.deepEqual(f.record.map(({ operation, server }) => [operation, server]), [["status", CODEX_STATUS.server]]);
 });
 
 test("closing during Send leaves a target lock across wrapper recreation; stale results do not dispatch", async (t) => {

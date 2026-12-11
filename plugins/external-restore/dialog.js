@@ -1,6 +1,6 @@
 const { createPicker, present } = require("./picker");
 const { createExternalRestoreTransport } = require("./api");
-const { registerFirstSendFixture } = require("./first-send-dialog");
+const { registerFirstSend } = require("./first-send-dialog");
 
 const DIALOG = "picker";
 const TITLE = "Open external session";
@@ -210,12 +210,13 @@ function registerExternalRestoreWithServer(ctx, openBoundTab, ui) {
 function registerNativeExternalRestore(ctx, ui) {
     const native = ctx.GetService("ExternalRestore");
     if (!native.Enabled()) return;
-    if (native.FirstSendFixtureEnabled()) {
+    const enabled = () => native.FirstSendEnabled?.() || native.FirstSendFixtureEnabled();
+    if (enabled()) {
         const sessions = ctx.GetService("Sessions");
         const servers = ctx.GetService("Servers");
         const tabs = ctx.GetService("Tabs");
-        const firstSend = registerFirstSendFixture(ctx, {
-            fixtureEnabled: () => native.FirstSendFixtureEnabled(),
+        const firstSend = registerFirstSend(ctx, {
+            enabled,
             readBinding: () => native.FirstSendBinding(),
             bindingChanged: { Connect: (changed) => {
                 sessions.RoutedChanged.Connect(changed);

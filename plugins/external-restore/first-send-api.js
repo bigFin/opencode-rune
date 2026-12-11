@@ -7,7 +7,7 @@ const REJECTIONS = {
 };
 const UUID = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/i;
 const BINDING_FIELDS = ["server", "directory", "projectId", "sessionId", "adapterId", "externalId", "stamp",
-    "policyId", "policyRevision", "policyDisclosure"];
+    "canSend", "policyId", "policyRevision", "policyDisclosure"];
 
 function present(value, max = Infinity) {
     return typeof value === "string" && value.length <= max && value.trim() !== "";
@@ -19,8 +19,14 @@ function validBinding(value) {
         /^(?:\/|[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i.test(value.directory) &&
         present(value.projectId) && present(value.stamp) &&
         typeof value.sessionId === "string" && /^ses_[A-Za-z0-9_-]{1,252}$/.test(value.sessionId) &&
-        present(value.adapterId, 256) && present(value.externalId, 4096) && value.sessionId !== value.externalId &&
-        validPolicy(bindingPolicy(value));
+        typeof value.adapterId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value.adapterId) &&
+        present(value.externalId, 4096) && value.sessionId !== value.externalId &&
+        (value.canSend === false ? value.policyId === undefined && value.policyRevision === undefined &&
+            value.policyDisclosure === undefined : canSend(value) && validPolicy(bindingPolicy(value)));
+}
+
+function canSend(binding) {
+    return binding != null && (binding.canSend === true || binding.canSend === undefined);
 }
 
 function captureBinding(value) {
@@ -135,11 +141,11 @@ function createFirstSendTransport(server) {
             return null;
         }),
         status: (binding) => request("status", binding, {}, 15, (value) => receipt(value, true)),
-        review: (binding, text) => validDraft(text) ? request("review", binding, { text }, 15, (value) =>
+        review: (binding, text) => canSend(binding) && validDraft(text) ? request("review", binding, { text }, 15, (value) =>
             validReview(value) ? { status: "reviewed", review: Object.freeze({
                 reviewID: value.reviewID, expiresAt: value.expiresAt, policy: policySnapshot(value.policy),
             }) } : null) : null,
-        confirm: (binding, text, review) => validDraft(text) && validBinding(binding) && validReview(review) &&
+        confirm: (binding, text, review) => canSend(binding) && validDraft(text) && validBinding(binding) && validReview(review) &&
             samePolicy(review.policy, bindingPolicy(binding)) ?
             request("confirm", binding, { text, reviewID: review.reviewID,
                 policy: { id: review.policy.id, revision: review.policy.revision },

@@ -43,6 +43,7 @@ function step(state, event) {
     if (event.type === "close") return [CLOSED];
     if (state === CLOSED) {
         if (event.type !== "open") return [state];
+        if (event.binding.canSend === false) return reading({ binding: event.binding, grant: false });
         return [{ phase: "checking", binding: event.binding }, { type: "capability" }];
     }
     const { phase, binding } = state;
@@ -58,6 +59,10 @@ function step(state, event) {
             return reading({ binding, grant: event.result.canSend });
         case "status":
             if (phase !== "reading") break;
+            // A native status-only binding can report the server's exact receipt
+            // without consulting an earlier journey's send-permission lock.
+            if (binding.canSend === false) return [locked(state, event.result || event.attempt,
+                event.result ? undefined : NO_STATUS)];
             if (event.attempt) return [locked(state, event.attempt, event.result ? undefined : NO_STATUS)];
             if (!event.result) return [locked(state, null, NO_STATUS)];
             if (state.grant === true && retryable(event.result)) return [editing(state, state.message)];
@@ -157,11 +162,13 @@ function createFirstSendController(hooks) {
             reviewPolicy: phase === "review" ? next.review.policy : undefined,
         });
         hooks.changed(view);
-        if (effect) return run(next, effect);
+        if (effect) return run(next, effect, event.type === "open");
     }
-    async function run(source, effect) {
+    async function run(source, effect, opening) {
         const { binding } = source;
-        if (!current(source, effect.type === "capability")) return;
+        // The host queues Dialog.Open; the initial request can start before
+        // the modal is visible. Its reply still requires the open dialog.
+        if (!current(source, opening)) return;
         const old = remembered(binding);
         if (effect.type === "confirm") remember(binding, { status: "submitting" });
         let result = null;

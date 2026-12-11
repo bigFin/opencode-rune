@@ -1,11 +1,19 @@
-# Rune external first send (guarded fixture only)
+# Rune external first send (explicit opt-in)
 
 This is a separate text-only dialog for a guarded, already-open external
 session. The ordinary composer remains unavailable on the wrapper.
 Selecting or restoring a session never opens this dialog or sends a prompt.
-The bundled restore picker can expose it only in the rooted, opted-in
-loopback fixture, for the synthetic `fixture-first-send` adapter. There is
-no production adapter approval.
+Enable `--external-session-restore --external-first-send` in an attended
+Rune window to let the selected live server qualify the exact restored
+adapter, such as `codex-acp`. Both flags are off by default. A headless run
+still needs the rooted `--harness-writes` opt-in. Rune uses the selected
+connection's authentication, does not follow redirects, and refuses to
+qualify an authenticated plaintext server outside loopback.
+
+The separate `--external-first-send-fixture` flag still requires
+`--external-session-restore`, rooted `--harness-writes`, an explicitly
+selected, unauthenticated `http://127.0.0.1:<port>` server, and the synthetic
+`fixture-first-send` adapter.
 
 ## Integration seam
 
@@ -19,10 +27,11 @@ leave the real server's adapter approval and flags alone.
 The hook `readBinding()` must return `null` unless the selected live connection
 still qualifies: the route guard has verified the read-only wrapper, the
 selected server advertises the marker and the four first-send POST operations,
-the wrapper matches the saved external adoption, and the placement is the
-canonical local project, not a remote workspace. It returns the in-memory
+and the wrapper matches the saved external adoption in the selected project's
+directory on that server. It returns the in-memory
 tuple `{server, directory, projectId, sessionId, adapterId, externalId, stamp,
-policyId, policyRevision, policyDisclosure}`. `server` is Rune's explicit live server key. Keep the opaque
+canSend}` with `policyId`, `policyRevision`, and `policyDisclosure` only when
+`canSend` is true. `server` is Rune's explicit live server key. Keep the opaque
 IDs exact. `stamp` must change when the route or connection changes, including
 when a connection is replaced under the same key or when switching away and
 back. Notify `bindingChanged` when that proof changes. This prototype checks
@@ -31,9 +40,12 @@ Do not implement the hook with only a cached picker result or only a marker:
 the marker does not contain the adapter or opaque external ID.
 
 The native `ExternalRestore` service supplies this current-binding proof
-only after verifying the exact marked handoff and validating the positive
-capability policy. The existing read-only dock stays in force for all other
-inputs and for direct opens.
+only after verifying the exact marked handoff. A positive capability must
+carry a valid policy; a denied capability can qualify only for reading an
+existing attempt or reservation. After restoring the wrapper again, use
+**View first-send status** to inspect that receipt even if the old plugin VM
+or connection is gone. It never offers the draft or send controls. The
+ordinary dock stays read-only, including for direct opens.
 
 ## Review and recovery
 

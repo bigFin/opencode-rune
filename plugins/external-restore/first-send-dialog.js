@@ -5,16 +5,18 @@ const EDIT = "first-send";
 const REVIEW = "first-send-review";
 const EDIT_TITLE = "First external message";
 const REVIEW_TITLE = "Review first external message";
+const STATUS_TITLE = "First-send status";
 
 function quote(value) {
     return JSON.stringify(value).replace(/[\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g,
         (char) => "\\u" + ("0000" + char.charCodeAt(0).toString(16)).slice(-4));
 }
 
-function receiptText(receipt) {
+function receiptText(receipt, statusOnly) {
     switch (receipt?.status) {
         case "submitting": return "A confirmation is still in progress. Do not send again.";
-        case "reserved": return "The first send is reserved. Read status before taking a fresh review.";
+        case "reserved": return statusOnly ? "The first send is reserved. Read status again to check for a receipt." :
+            "The first send is reserved. Read status before taking a fresh review.";
         case "not-started": return "No first-send attempt is recorded for this binding.";
         case "not-attempted": return "The first-send slot was released without an attempt.";
         case "unknown": return "The harness may have received this message. It wasn’t resent.";
@@ -30,6 +32,7 @@ function receiptText(receipt) {
 function render(ui, view, editor, act, close) {
     const { phase, binding } = view;
     const review = phase === "review";
+    const statusOnly = binding?.canSend === false;
     const body = [];
     const actions = [
         ui.button({
@@ -56,7 +59,7 @@ function render(ui, view, editor, act, close) {
         ].join("\n"), { dir: "ltr", color: "text-muted" }));
     }
     status(view.message);
-    status(receiptText(view.receipt));
+    status(receiptText(view.receipt, statusOnly));
     switch (phase) {
         case "checking": status("Checking whether the selected server offers first send…"); break;
         case "reading": status("Reading first-send status. No prompt is sent by this check."); break;
@@ -95,18 +98,19 @@ function render(ui, view, editor, act, close) {
             break;
     }
     return ui.col({ w: "full", h: "full" }, [
-        ui.dialogHeader({ title: review ? REVIEW_TITLE : EDIT_TITLE, closeLabel: review ? "Cancel review" : "Close" }),
+        ui.dialogHeader({ title: statusOnly ? STATUS_TITLE : review ? REVIEW_TITLE : EDIT_TITLE, closeLabel: review ? "Cancel review" : "Close" }),
         ui.col({ w: "full", grow: 1, shrink: true, minH: 0, px: 16, pb: 16, gap: 12, scrollY: true }, body),
         ui.row({ w: "full", px: 16, pb: 16, gap: 8, justify: "end", wrap: true }, actions),
     ]);
 }
 
-// No registration by discovery or on selection. An isolated fixture caller
-// must explicitly opt in and provide a *verified*, currently guarded route.
+// No registration by discovery or on selection. The caller must explicitly
+// opt in and provide a *verified*, currently guarded route.
 // A picker result alone is not a route proof.
 /** @param {WindowContext} ctx */
-function registerFirstSendFixture(ctx, hooks, suppliedUi) {
-    if (hooks?.fixtureEnabled?.() !== true) return null;
+function registerFirstSend(ctx, hooks, suppliedUi) {
+    const enabled = () => hooks?.enabled?.() === true;
+    if (!enabled()) return null;
     if (typeof hooks.readBinding !== "function" || typeof hooks.bindingChanged?.Connect !== "function") {
         throw new Error("First send needs a guarded binding and route change signal");
     }
@@ -118,7 +122,7 @@ function registerFirstSendFixture(ctx, hooks, suppliedUi) {
     let dialogId;
     const controller = createFirstSendController({
         transport: createFirstSendTransport(ctx.GetService("Server")),
-        readBinding: () => hooks.fixtureEnabled() === true ? hooks.readBinding() : null,
+        readBinding: () => enabled() ? hooks.readBinding() : null,
         readDraft: () => editor.Text(),
         isVisible: visible,
         now: () => Date.now(),
@@ -167,4 +171,8 @@ function registerFirstSendFixture(ctx, hooks, suppliedUi) {
     };
 }
 
-module.exports = { registerFirstSendFixture };
+function registerFirstSendFixture(ctx, hooks, ui) {
+    return registerFirstSend(ctx, { ...hooks, enabled: () => hooks?.fixtureEnabled?.() }, ui);
+}
+
+module.exports = { registerFirstSend, registerFirstSendFixture };

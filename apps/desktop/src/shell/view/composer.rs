@@ -112,15 +112,18 @@ fn protected_composer(s: &App, p: &Pal, access: ComposerAccess) -> El {
         status
     };
     use crate::plugin_host::services::external_restore;
-    let review = (access == ComposerAccess::ReadOnly && external_restore::offers_first_send(s)).then(|| {
-        opencode_ui::widgets::button("Review first external message", rune_kit::ButtonVariant::Ghost)
-            .on_press_tx(external_restore::open_first_send)
-            .build(opencode_ui::palette::kit(p))
-    });
+    let first_send = (access == ComposerAccess::ReadOnly)
+        .then(|| external_restore::first_send_label(s))
+        .flatten()
+        .map(|label| {
+            opencode_ui::widgets::button(label, rune_kit::ButtonVariant::Ghost)
+                .on_press_tx(external_restore::open_first_send)
+                .build(opencode_ui::palette::kit(p))
+        });
     row().key("protected-composer").w_full().center().gap(12.0).padding(16.0)
         .child(status)
         .children(retry)
-        .children(review)
+        .children(first_send)
 }
 
 /// The composer. A timeline image dragged onto it attaches, as a file from Finder does; the page
