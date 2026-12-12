@@ -32,10 +32,14 @@ function setup(options = {}) {
     const toasts = [];
     const editorsRead = new Set();
     let command;
+    let popover;
+    let dialog;
     const slots = new Map();
+    let popoverOpen = false;
+    let dialogOpen = false;
     let dirty = true;
-    let panelTree = null;
-    const settings = { live: true, writable: true, server: "server-1", panelProps: { width: 1280, height: 820 }, ...options };
+    let tree = null;
+    const settings = { live: true, writable: true, server: "server-1", ...options };
     const invalidate = () => { dirty = true; };
     const services = {
         Server: {
@@ -61,12 +65,40 @@ function setup(options = {}) {
                 return settings.openTab ? settings.openTab(spec) : `tab:${spec.sessionId}`;
             },
         },
+        Popover: {
+            Open: (spec) => {
+                actions.push({ type: "popover.open", spec });
+                popoverOpen = true;
+                invalidate();
+            },
+            Close: () => {
+                if (popoverOpen) actions.push({ type: "popover.close" });
+                popoverOpen = false;
+                invalidate();
+            },
+            IsOpen: (id) => popoverOpen && id === "picker",
+        },
+        Dialog: {
+            Open: (id) => {
+                actions.push({ type: "dialog.open", id });
+                dialogOpen = true;
+                invalidate();
+            },
+            Close: () => {
+                if (dialogOpen) actions.push({ type: "dialog.close" });
+                dialogOpen = false;
+                invalidate();
+            },
+            IsOpen: (id) => dialogOpen && id === "open",
+        },
         Toast: { Error: (title, message) => { toasts.push({ title, message }); } },
     };
     const ctx = {
         GetService: (name) => services[name],
         AddCommand: (spec) => { command = spec; },
         AddSlot: (spec) => { slots.set(spec.at, spec); },
+        AddPopover: (spec) => { popover = spec; },
+        AddDialog: (spec) => { dialog = spec; },
         CreateSignal: () => ({ Fire: invalidate, Version: () => 0 }),
         CreateEditor: (initial) => {
             let text = initial;
@@ -100,22 +132,28 @@ function setup(options = {}) {
         return require(name);
     }, { exports: {} });
 
-    function render(propsOverride) {
-        if (propsOverride || dirty) {
+    function render() {
+        if (!popoverOpen && !dialogOpen) return null;
+        if (dirty) {
             editorsRead.clear();
-            panelTree = slots.get("window.right").render({}, propsOverride || settings.panelProps);
+            tree = popoverOpen ? popover.render({}, {}) : dialog.render({}, {});
             dirty = false;
         }
-        return panelTree;
+        return tree;
     }
     function renderSidebar(props = {}) {
         return slots.get("sidebar.section").render({}, props);
+    }
+    function findSidebarEntry(props = {}) {
+        const tree = renderSidebar(props);
+        return tree ? flatten(tree).find((n) => n.props.key === "acp-sidebar-entry") : null;
     }
     function find(key) {
         return flatten(render()).find((n) => n.props.key === key);
     }
     return {
-        command, slots, render, renderSidebar, find, calls, actions, toasts,
+        command, render, renderSidebar, findSidebarEntry, find, calls, actions, toasts,
+        openFromSidebar: (props = {}) => findSidebarEntry(props).props.onPress(),
         press: (key) => {
             const target = find(key);
             assert.ok(
@@ -139,44 +177,62 @@ function setup(options = {}) {
         },
         text: () => flatten(render()).filter((n) => n.type === "text").map((n) => n.props.text).join("\n"),
         ids: () => (find("acp-session-list")?.children ?? []).map((n) => n.props.key),
-        close: () => {
-            const btn = find("acp-close");
-            if (btn) btn.props.onPress();
+        dismissPopoverOutside: () => {
+            popoverOpen = false;
+            invalidate();
+        },
+        dismissDialog: () => {
+            dialogOpen = false;
+            dialog.onDismiss();
         },
         update: (updates) => { Object.assign(settings, updates); invalidate(); },
     };
 }
 
-test("sidebar entry toggles the docked panel and hides when the server is offline", async () => {
+test("sidebar entry opens a right-anchored flyout popover beside the sidebar row and hides when offline", async () => {
     const picker = setup();
     assert.equal(picker.render(), null);
 
-    const closedRow = picker.renderSidebar({ server: "server-1", directory: "/workspace/routed" });
+    const sidebarRoot = picker.renderSidebar({ server: "server-1", directory: "/workspace/routed" });
+    assert.notEqual(sidebarRoot.props.key, "acp-sidebar-entry");
+    const closedRow = picker.findSidebarEntry({ server: "server-1", directory: "/workspace/routed" });
     assert.equal(closedRow.props.key, "acp-sidebar-entry");
     assert.equal(closedRow.props.role, "button");
     assert.equal(closedRow.props.fill, undefined);
 
     await closedRow.props.onPress();
-    assert.ok(picker.render());
-    const openRow = picker.renderSidebar({ server: "server-1", directory: "/workspace/routed" });
+    assert.deepEqual(picker.actions[0], {
+        type: "popover.open",
+        spec: {
+            id: "picker",
+            anchorKey: "acp-sidebar-entry",
+            triggerKey: "acp-sidebar-entry",
+            side: "right",
+            align: "start",
+            gap: 8,
+        },
+    });
+    assert.ok(picker.find("acp-popover-card"));
+    assert.equal(picker.find("acp-popover-card").props.w, 380);
+    assert.equal(picker.find("acp-popover-card").props.shadow, "floating");
+    const openRow = picker.findSidebarEntry({ server: "server-1", directory: "/workspace/routed" });
     assert.equal(openRow.props.fill, "surface-selected");
 
-    openRow.props.onPress();
+    // Clicking the sidebar row again toggles the popover closed.
+    await openRow.props.onPress();
     assert.equal(picker.render(), null);
 
     picker.update({ live: false });
     assert.equal(picker.renderSidebar({}), null);
 });
 
-test("docked panel uses full-height listbox, explicit keys, shortTail IDs, and responsive width", async () => {
+test("sidebar popover uses listbox options, explicit keys, shortTail IDs, and bounded scrolling", async () => {
     const picker = setup({ request: ({ path }) => path.includes("/sessions?")
         ? page(Array.from({ length: 100 }, (_, i) => session(`sess-scroll-${String(i).padStart(4, "0")}`, `Thread ${i}`)), "more")
         : backends(alpha, beta) });
-    await picker.command.run();
+    await picker.openFromSidebar();
 
-    const wide = picker.render({ width: 1280, height: 820 });
-    assert.equal(picker.find("acp-panel").props.w, 360);
-    assert.equal(picker.find("acp-panel").props.h, "full");
+    const root = picker.render();
     const content = picker.find("acp-panel-content");
     const contentKeys = content.children.map((child) => child.props.key);
     assert.equal(contentKeys.every((key) => typeof key === "string" && key.length > 0), true);
@@ -186,7 +242,7 @@ test("docked panel uses full-height listbox, explicit keys, shortTail IDs, and r
     assert.equal(list.type, "listbox");
     assert.equal(list.props.focusGroup, true);
     assert.equal(list.props.scrollY, true);
-    assert.equal(list.props.grow, 1);
+    assert.equal(list.props.maxH, 240);
     assert.equal(list.props.shrink, true);
     assert.equal(picker.ids().length, 100);
     assert.equal(flatten(list).includes(picker.find("acp-manual-id")), false);
@@ -195,7 +251,7 @@ test("docked panel uses full-height listbox, explicit keys, shortTail IDs, and r
     assert.match(picker.text(), /Attaches without sending a prompt/);
     assert.match(picker.text(), /Project matching depends on the harness/);
 
-    const nodes = flatten(wide);
+    const nodes = flatten(root);
     const options = nodes.filter((n) => n.type === "option");
     assert.equal(options.length, 100);
     assert.equal(options[0].props.label, "Thread 0");
@@ -211,10 +267,6 @@ test("docked panel uses full-height listbox, explicit keys, shortTail IDs, and r
         assert.ok(["primary", "neutral", "ghost"].includes(props.variant));
     }
 
-    const compact = picker.render({ width: 760, height: 560 });
-    assert.ok(compact);
-    assert.equal(picker.find("acp-panel").props.w, 320);
-
     picker.press("acp-close");
     assert.equal(picker.render(), null);
 });
@@ -222,14 +274,13 @@ test("docked panel uses full-height listbox, explicit keys, shortTail IDs, and r
 test("read-only allows browsing sessions but blocks opening without sending a POST", async () => {
     const picker = setup({ writable: false });
     assert.equal(picker.command.enabled(), true);
-    await picker.command.run();
+    await picker.openFromSidebar();
     assert.deepEqual(picker.ids(), ["session-ext-1"]);
     assert.match(picker.text(), /server is read-only/);
     picker.input("acp-manual-id", "ext-manual");
     assert.equal(picker.find("acp-open").props.disabled, true);
     await picker.submitField("acp-manual-id");
     assert.deepEqual(picker.calls.map((call) => call.method), ["GET", "GET"]);
-    assert.deepEqual(picker.actions, []);
 
     picker.update({ writable: true });
     const open = picker.find("acp-open").props;
@@ -237,28 +288,19 @@ test("read-only allows browsing sessions but blocks opening without sending a PO
     picker.update({ writable: false });
     await open.onPress();
     assert.deepEqual(picker.calls.map((call) => call.method), ["GET", "GET"]);
-    assert.deepEqual(picker.actions, []);
+    assert.equal(picker.actions.some((a) => a.type === "tab.open"), false);
 });
 
-test("changing the active project or server shows a switch banner and blocks stale-server writes", async () => {
+test("changing the active server blocks writes to the captured scope", async () => {
     const picker = setup();
-    await picker.command.run();
+    await picker.openFromSidebar();
     picker.press("session-ext-1");
     const open = picker.find("acp-open").props;
-
-    picker.update({ server: "server-2", routed: { directory: "/workspace/other" } });
+    picker.update({ server: "server-2" });
     assert.equal(picker.find("acp-open").props.disabled, true);
-    assert.ok(picker.find("acp-switch-scope"));
     await open.onPress();
     assert.match(picker.text(), /active server changed/);
     assert.deepEqual(picker.calls.map((call) => call.method), ["GET", "GET"]);
-
-    await picker.press("acp-switch-scope");
-    assert.equal(picker.find("acp-switch-scope"), undefined);
-    assert.deepEqual(picker.calls.slice(-2).map((c) => c.scope), [
-        { server: "server-2", directory: "/workspace/other" },
-        { server: "server-2", directory: "/workspace/other" },
-    ]);
 });
 
 test("directory precedence covers routed sessions, active draft tabs, slot props, and active composers", async () => {
@@ -276,7 +318,7 @@ test("directory precedence covers routed sessions, active draft tabs, slot props
         [null, undefined, tabs, {}, "/workspace/draft"],
     ]) {
         const picker = setup({ routed, composer: service, tabs: activeTabs });
-        await picker.renderSidebar(sidebarProps).props.onPress();
+        await picker.openFromSidebar(sidebarProps);
         assert.equal(picker.calls.length, 2);
         for (const call of picker.calls) {
             assert.deepEqual(call.scope, { server: "server-1", directory: expected });
@@ -291,12 +333,22 @@ test("directory precedence covers routed sessions, active draft tabs, slot props
         assert.match(missing.toasts[0].message, /Open a project or session/);
         assert.deepEqual(missing.calls, []);
     }
+
+    // Reopening immediately on a just-opened wrapper tab whose metadata hasn't synced yet keeps its directory.
+    const pendingSync = setup({ routed: { directory: "/workspace/start" } });
+    await pendingSync.openFromSidebar();
+    pendingSync.press("session-ext-1");
+    await pendingSync.press("acp-open");
+    pendingSync.update({ routed: null, tabs: [{ active: true, kind: "session", sessionId: "ses_wrapper", directory: "" }] });
+    assert.equal(pendingSync.findSidebarEntry({}).props.disabled, false);
+    await pendingSync.openFromSidebar();
+    assert.deepEqual(pendingSync.calls.slice(-1)[0].scope, { server: "server-1", directory: "/workspace/attached" });
 });
 
 test("filter and manual ID react to editor text, and selecting a row clears the manual ID", async () => {
     const picker = setup({ request: ({ path }) => path.includes("/sessions?")
         ? page([session("ext-1", "One"), session("ext-2", "Two")], "more") : backends(alpha) });
-    await picker.command.run();
+    await picker.openFromSidebar();
     assert.equal(picker.find("acp-open").props.disabled, true);
     assert.equal(picker.find("acp-filter").props.clearable, false);
     picker.input("acp-manual-id", "   ");
@@ -326,7 +378,7 @@ test("harness switch clears both editors, selection, old pages, and inherited li
         if (cursorOf(path)) return { ok: false, status: 502, error: "Previous page failed" };
         return page([session("same-id")], "old-cursor");
     } });
-    await picker.command.run();
+    await picker.openFromSidebar();
     picker.press("session-same-id");
     await picker.press("acp-more");
     await picker.press("acp-more");
@@ -357,7 +409,7 @@ test("switching from an unlistable harness restores the filter and ignores out-o
         if (path.includes("/beta/")) return pending.promise;
         return ++alphaCalls === 1 ? page([], null, false) : page([session("alpha-now")]);
     } });
-    await picker.command.run();
+    await picker.openFromSidebar();
     assert.equal(picker.find("acp-filter"), undefined);
     assert.match(picker.text(), /does not advertise session listing/);
     picker.input("acp-manual-id", "old-id");
@@ -370,13 +422,13 @@ test("switching from an unlistable harness restores the filter and ignores out-o
     assert.deepEqual(picker.ids(), ["session-alpha-now"]);
 });
 
-test("a failed Tabs.Open keeps state and retry focuses the existing wrapper while keeping the panel docked", async () => {
+test("a failed Tabs.Open keeps state and retry focuses the existing wrapper before closing the popover", async () => {
     const picker = setup({
         request: ({ method, path }) => method === "POST" ? wrapper("ses_existing", false)
             : path.includes("/sessions?") ? page([session("ext-1", "Keep this selection")]) : backends(alpha),
         openTab: () => null,
     });
-    await picker.command.run();
+    await picker.openFromSidebar();
     picker.input("acp-filter", "keep");
     picker.press("session-ext-1");
     picker.input("acp-manual-id", "ext-manual");
@@ -386,27 +438,38 @@ test("a failed Tabs.Open keeps state and retry focuses the existing wrapper whil
     assert.equal(picker.find("acp-manual-id").props.editor.Text(), "ext-manual");
     assert.equal(picker.find("session-ext-1").props.selected, true);
     const attempted = { type: "tab.open", spec: { server: "server-1", sessionId: "ses_existing", directory: "/workspace/attached", focus: true } };
-    assert.deepEqual(picker.actions, [attempted]);
+    assert.deepEqual(picker.actions.slice(1), [attempted]);
     picker.update({ openTab: () => "existing-tab" });
     await picker.press("acp-open");
-    assert.deepEqual(picker.actions, [attempted, attempted]);
-    assert.ok(picker.render());
-    assert.equal(picker.find("acp-manual-id").props.editor.Text(), "");
+    assert.deepEqual(picker.actions.slice(1), [attempted, attempted, { type: "popover.close" }]);
+    assert.equal(picker.render(), null);
     assert.deepEqual(picker.calls.filter((call) => call.method === "POST").map((call) => call.body), [
         { sessionId: "ext-manual" }, { sessionId: "ext-manual" },
     ]);
 });
 
+test("command palette opens the dialog fallback and closes cleanly on submit", async () => {
+    const picker = setup();
+    await picker.command.run();
+    assert.deepEqual(picker.actions[0], { type: "dialog.open", id: "open" });
+    assert.equal(picker.find("acp-popover-card"), undefined);
+    picker.press("session-ext-1");
+    await picker.press("acp-open");
+    assert.equal(picker.render(), null);
+    assert.equal(picker.actions.some((a) => a.type === "dialog.close"), true);
+    assert.equal(picker.actions.some((a) => a.type === "tab.open"), true);
+});
+
 test("backend discovery distinguishes HTTP 404 from an empty enabled harness list", async () => {
     const unsupported = setup({ request: () => ({ ok: false, status: 404 }) });
-    await unsupported.command.run();
+    await unsupported.openFromSidebar();
     const error = flatten(unsupported.render()).find((n) => n.props.color === "status-danger");
     assert.match(error.props.text, /does not support external ACP session listing/);
     assert.equal(unsupported.calls.length, 1);
     assert.equal(unsupported.find("acp-open"), undefined);
 
     const empty = setup({ request: () => backends() });
-    await empty.command.run();
+    await empty.openFromSidebar();
     assert.match(empty.text(), /No ACP harnesses are enabled/);
     assert.equal(empty.find("acp-manual-id"), undefined);
     assert.equal(empty.find("acp-open"), undefined);
@@ -420,13 +483,13 @@ test("manual ID recovers from a list error and supports Enter submit retry", asy
         if (path.includes("/sessions?")) return { ok: false, status: 500, json: { message: "Listing failed" } };
         return backends(alpha);
     } });
-    await picker.command.run();
+    await picker.openFromSidebar();
     assert.match(picker.text(), /Listing failed/);
     picker.input("acp-manual-id", " ext-manual ");
     await picker.submitField("acp-manual-id");
     assert.match(picker.text(), /Server unavailable/);
     await picker.submitField("acp-manual-id");
-    assert.equal(picker.find("acp-manual-id").props.editor.Text(), "");
+    assert.equal(picker.render(), null);
     assert.equal(posts, 2);
     assert.deepEqual(picker.calls[2].body, { sessionId: "ext-manual" });
 });
@@ -437,7 +500,7 @@ test("manual open remains usable during listing regardless of which request fini
         const openResult = deferred();
         const picker = setup({ request: ({ method, path }) => method === "POST" ? openResult.promise
             : path.includes("/sessions?") ? listResult.promise : backends(alpha) });
-        const discovering = picker.command.run();
+        const discovering = picker.openFromSidebar();
         await new Promise((done) => setImmediate(done));
         picker.input("acp-manual-id", "ext-manual");
         const opening = picker.press("acp-open");
@@ -462,7 +525,24 @@ test("manual open remains usable during listing regardless of which request fini
     }
 });
 
-test("late discovery and list completions cannot repopulate a closed or reopened panel", async () => {
+test("dismissing the popover outside during discovery, listing, or open ignores late completions", async () => {
+    const openResult = deferred();
+    const picker = setup({ request: ({ method, path }) => method === "POST" ? openResult.promise
+        : path.includes("/sessions?") ? page([session("ext-1")]) : backends(alpha) });
+    await picker.openFromSidebar();
+    picker.press("session-ext-1");
+    const opening = picker.press("acp-open");
+    assert.equal(picker.find("acp-open").props.text, "Opening…");
+    // Host closes popover via outside click / Escape without calling JS onDismiss.
+    picker.dismissPopoverOutside();
+    openResult.resolve(wrapper());
+    await opening;
+    assert.equal(picker.render(), null);
+    assert.equal(picker.actions.some((a) => a.type === "tab.open"), false);
+    assert.deepEqual(picker.calls[2].body, { sessionId: "ext-1", title: "ext-1" });
+});
+
+test("late discovery and list completions cannot repopulate a dismissed or reopened dialog", async () => {
     for (const delayDiscovery of [true, false]) {
         const result = deferred();
         let discovery = 0;
@@ -476,7 +556,7 @@ test("late discovery and list completions cannot repopulate a closed or reopened
         const first = picker.command.run();
         await new Promise((done) => setImmediate(done));
         assert.equal(picker.calls.length, delayDiscovery ? 1 : 2);
-        picker.close();
+        picker.dismissDialog();
         assert.equal(picker.render(), null);
         await picker.command.run();
         result.resolve(delayDiscovery ? backends(alpha) : page([session("stale")]));
@@ -484,22 +564,6 @@ test("late discovery and list completions cannot repopulate a closed or reopened
         assert.deepEqual(picker.ids(), ["session-new"]);
         assert.equal(picker.calls.length, delayDiscovery ? 3 : 4);
     }
-});
-
-test("closing during an open ignores its late result and never opens a tab", async () => {
-    const result = deferred();
-    const picker = setup({ request: ({ method, path }) => method === "POST" ? result.promise
-        : path.includes("/sessions?") ? page([session("ext-1")]) : backends(alpha) });
-    await picker.command.run();
-    picker.press("session-ext-1");
-    const opening = picker.press("acp-open");
-    assert.equal(picker.find("acp-open").props.text, "Opening…");
-    picker.close();
-    result.resolve(wrapper());
-    await opening;
-    assert.equal(picker.render(), null);
-    assert.deepEqual(picker.actions, []);
-    assert.deepEqual(picker.calls[2].body, { sessionId: "ext-1", title: "ext-1" });
 });
 
 test("pagination deduplicates each page and stops a cursor cycle; Refresh resets the cycle guard", async () => {
@@ -511,7 +575,7 @@ test("pagination deduplicates each page and stops a cursor cycle; Refresh resets
             default: return page([session("1", "Keep first"), session("1", "Ignore later")], "page-a");
         }
     } });
-    await picker.command.run();
+    await picker.openFromSidebar();
     assert.deepEqual(picker.ids(), ["session-1"]);
     await picker.press("acp-more");
     assert.deepEqual(picker.ids(), ["session-1", "session-2"]);
@@ -533,7 +597,7 @@ test("a failed next page can retry and a self-repeating cursor stops after succe
         return ++pages === 1 ? { ok: false, status: 503, error: "Retry this page" }
             : page([session("2")], "same");
     } });
-    await picker.command.run();
+    await picker.openFromSidebar();
     await picker.press("acp-more");
     assert.match(picker.text(), /Retry this page/);
     assert.deepEqual(picker.ids(), ["session-1"]);
