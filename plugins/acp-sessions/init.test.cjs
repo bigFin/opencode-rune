@@ -91,6 +91,8 @@ function setup(options = {}) {
     const ui = {
         row: (props, children) => node("row", props, children),
         col: (props, children) => node("col", props, children),
+        listbox: (props, children) => node("listbox", props, children),
+        option: (props, children) => node("option", props, children),
         text: (text, props) => node("text", { ...props, text }),
         field: (props) => node("field", props),
         button: (props) => node("button", props),
@@ -116,10 +118,10 @@ function setup(options = {}) {
     return {
         command, render, find, calls, actions, toasts,
         press: (key) => {
-            const button = find(key);
-            assert.equal(button?.type, "button", `Missing button: ${key}`);
-            assert.notEqual(button.props.disabled, true, `Disabled button: ${key}`);
-            return button.props.onPress();
+            const target = find(key);
+            assert.ok(target && (target.type === "button" || target.type === "option"), `Missing button or option: ${key}`);
+            assert.notEqual(target.props.disabled, true, `Disabled control: ${key}`);
+            return target.props.onPress();
         },
         input: (key, value) => {
             const field = find(key);
@@ -134,23 +136,44 @@ function setup(options = {}) {
     };
 }
 
-test("all picker buttons use Rune props and a large session list scrolls independently", async () => {
+test("picker uses Rune listbox options, explicit top-level keys, and independent scrolling", async () => {
     const picker = setup({ request: ({ path }) => path.includes("/sessions?")
-        ? page(Array.from({ length: 100 }, (_, i) => session(`ext-${i}`, `Thread ${i}`)), "more")
+        ? page(Array.from({ length: 100 }, (_, i) => session(`sess-scroll-${String(i).padStart(4, "0")}`, `Thread ${i}`)), "more")
         : backends(alpha, beta) });
     await picker.command.run();
-    const nodes = flatten(picker.render());
-    assert.equal(picker.render().props.pad, 16);
-    assert.equal(picker.find("acp-session-list").props.scrollY, true);
-    assert.equal(picker.find("acp-session-list").props.maxH, 200);
-    assert.equal(picker.find("acp-session-list").props.shrink, true);
+    const root = picker.render();
+    const nodes = flatten(root);
+    assert.equal(root.props.pad, 16);
+    const topKeys = root.children.map((child) => child.props.key);
+    assert.equal(topKeys.every((key) => typeof key === "string" && key.length > 0), true);
+    assert.equal(new Set(topKeys).size, topKeys.length);
+
+    const list = picker.find("acp-session-list");
+    assert.equal(list.type, "listbox");
+    assert.equal(list.props.focusGroup, true);
+    assert.equal(list.props.scrollY, true);
+    assert.equal(list.props.maxH, 200);
+    assert.equal(list.props.shrink, true);
     assert.equal(picker.ids().length, 100);
-    assert.equal(flatten(picker.find("acp-session-list")).includes(picker.find("acp-manual-id")), false);
-    assert.equal(flatten(picker.find("acp-session-list")).includes(picker.find("acp-open")), false);
+    assert.equal(flatten(list).includes(picker.find("acp-manual-id")), false);
+    assert.equal(flatten(list).includes(picker.find("acp-open")), false);
     assert.match(picker.text(), /loaded sessions only/);
-    assert.match(picker.text(), /validated when you send your first prompt/);
+    assert.match(picker.text(), /Attaches without sending a prompt/);
+    assert.match(picker.text(), /project matching depends on the harness/);
+
+    const options = nodes.filter((node) => node.type === "option");
+    assert.equal(options.length, 100);
+    assert.equal(options[0].props.label, "Thread 0");
+    assert.equal(options[0].children[1].props.text, "…oll-0000");
+    assert.equal(options[99].children[1].props.text, "…oll-0099");
+    for (const { props } of options) {
+        assert.ok(props.label);
+        assert.equal(typeof props.onPress, "function");
+        assert.equal("onClick" in props, false);
+    }
+
     const buttons = nodes.filter((node) => node.type === "button");
-    assert.equal(buttons.length, 106);
+    assert.equal(buttons.length, 6);
     for (const { props } of buttons) {
         assert.ok(props.text);
         assert.equal(typeof props.onPress, "function");
@@ -195,17 +218,21 @@ test("changing the active server blocks writes to the captured picker scope", as
     assert.deepEqual(picker.calls.map((call) => call.method), ["GET", "GET"]);
 });
 
-test("directory precedence covers routed sessions, composers, and the active draft tab", async () => {
+test("directory precedence covers routed sessions, active draft tabs, and active composers", async () => {
     const tabs = [{ active: false, directory: "/workspace/inactive" }, { active: true, directory: "/workspace/draft", kind: "draft" }];
-    const composer = { Directory: () => "/workspace/composer" };
-    for (const [routed, service, expected] of [
-        [{ directory: "/workspace/routed" }, composer, "/workspace/routed"],
-        [null, composer, "/workspace/composer"],
-        [null, { Directory: () => "" }, "/workspace/draft"],
-        [null, {}, "/workspace/draft"],
-        [null, undefined, "/workspace/draft"],
+    const activeComposer = { Active: () => true, Directory: () => "/workspace/composer" };
+    const legacyComposer = { Directory: () => "/workspace/composer" };
+    const inactiveComposer = { Active: () => false, Directory: () => "/workspace/default-home" };
+    for (const [routed, service, activeTabs, expected] of [
+        [{ directory: "/workspace/routed" }, activeComposer, tabs, "/workspace/routed"],
+        [null, activeComposer, tabs, "/workspace/draft"],
+        [null, activeComposer, [tabs[0]], "/workspace/composer"],
+        [null, legacyComposer, [tabs[0]], "/workspace/composer"],
+        [null, { Directory: () => "" }, tabs, "/workspace/draft"],
+        [null, {}, tabs, "/workspace/draft"],
+        [null, undefined, tabs, "/workspace/draft"],
     ]) {
-        const picker = setup({ routed, composer: service, tabs });
+        const picker = setup({ routed, composer: service, tabs: activeTabs });
         assert.equal(picker.command.enabled(), true);
         await picker.command.run();
         assert.equal(picker.calls.length, 2);
@@ -213,11 +240,15 @@ test("directory precedence covers routed sessions, composers, and the active dra
             assert.deepEqual(call.scope, { server: "server-1", directory: expected });
         }
     }
-    const missing = setup({ routed: null, tabs: [tabs[0]] });
-    assert.equal(missing.command.enabled(), false);
-    await missing.command.run();
-    assert.match(missing.toasts[0].message, /Open a project or session/);
-    assert.deepEqual(missing.calls, []);
+    for (const missing of [
+        setup({ routed: null, tabs: [tabs[0]] }),
+        setup({ routed: null, composer: inactiveComposer, tabs: [tabs[0]] }),
+    ]) {
+        assert.equal(missing.command.enabled(), false);
+        await missing.command.run();
+        assert.match(missing.toasts[0].message, /Open a project or session/);
+        assert.deepEqual(missing.calls, []);
+    }
 });
 
 test("filter and manual ID react to editor text, and selecting a row clears the manual ID", async () => {
@@ -268,7 +299,8 @@ test("harness switch clears both editors, selection, old pages, and inherited li
     pending.resolve(page([session("same-id")], "old-cursor"));
     await switching;
     assert.deepEqual(picker.ids(), ["session-same-id"]);
-    assert.equal(picker.find("session-same-id").props.variant, "ghost");
+    assert.equal(picker.find("session-same-id").props.selected, false);
+    assert.equal(picker.find("session-same-id").props.fill, undefined);
     assert.equal(picker.find("acp-open").props.disabled, true);
     assert.ok(picker.find("acp-more"));
 });
@@ -308,7 +340,8 @@ test("a failed Tabs.Open keeps state and retry focuses the existing wrapper befo
     assert.match(picker.text(), /Could not open the session tab.*retry/);
     assert.equal(picker.find("acp-filter").props.editor.Text(), "keep");
     assert.equal(picker.find("acp-manual-id").props.editor.Text(), "ext-manual");
-    assert.equal(picker.find("session-ext-1").props.variant, "primary");
+    assert.equal(picker.find("session-ext-1").props.selected, true);
+    assert.equal(picker.find("session-ext-1").props.fill, "surface-selected");
     const attempted = { type: "tab.open", spec: { server: "server-1", sessionId: "ses_existing", directory: "/workspace/attached", focus: true } };
     assert.deepEqual(picker.actions, [attempted]);
     picker.update({ openTab: () => "existing-tab" });
@@ -439,7 +472,7 @@ test("pagination deduplicates each page and stops a cursor cycle; Refresh resets
     assert.deepEqual(picker.ids(), ["session-1", "session-2"]);
     await picker.press("acp-more");
     assert.deepEqual(picker.ids(), ["session-1", "session-2", "session-3"]);
-    assert.equal(picker.find("session-1").props.text, "Keep first");
+    assert.equal(picker.find("session-1").props.label, "Keep first");
     assert.equal(picker.find("acp-more"), undefined);
     assert.deepEqual(picker.calls.slice(1).map(({ path }) => cursorOf(path)), [null, "page-a", "page-b"]);
     await picker.press("acp-refresh");

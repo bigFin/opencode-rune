@@ -36,8 +36,8 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function activeDirectory() {
         return Sessions.Routed()?.directory?.trim() ||
-            Composer?.Directory?.()?.trim() ||
-            Tabs.List().find((tab) => tab.active)?.directory?.trim();
+            Tabs.List().find((tab) => tab.active)?.directory?.trim() ||
+            (Composer?.Active?.() === false ? "" : Composer?.Directory?.()?.trim());
     }
 
     function advance(event) {
@@ -217,12 +217,12 @@ module.exports = plugin.defineWindow((ctx) => {
             const targetTitle = manualId !== "" ? undefined : selected ? selected.title : undefined;
 
             const children = [
-                ui.text(`${s.scope.directory}`, { size: 12, color: "text-muted" }),
+                ui.text(`${s.scope.directory}`, { key: "acp-dir", size: 12, color: "text-muted" }),
             ];
 
             if (s.backends.length > 1) {
                 children.push(
-                    ui.row({ w: "full", gap: 6, wrap: true }, s.backends.map((backend) =>
+                    ui.row({ key: "acp-backends", w: "full", gap: 6, wrap: true }, s.backends.map((backend) =>
                         ui.button({
                             key: `backend-${backend.id}`,
                             text: backend.name,
@@ -246,17 +246,17 @@ module.exports = plugin.defineWindow((ctx) => {
                     )),
                 );
             } else if (activeBackend) {
-                children.push(ui.text(`Harness: ${activeBackend.name}`, { size: 13, weight: "medium", color: "text-chrome" }));
+                children.push(ui.text(`Harness: ${activeBackend.name}`, { key: "acp-harness-label", size: 13, weight: "medium", color: "text-chrome" }));
             }
 
             if (blocked || s.error) {
-                children.push(ui.text(blocked || s.error, { size: 13, color: "status-danger", wrap: true }));
+                children.push(ui.text(blocked || s.error, { key: "acp-error", size: 13, color: "status-danger", wrap: true }));
             }
 
             if (s.phase === "discovering") {
-                children.push(ui.text("Loading enabled ACP harnesses…", { size: 13, color: "text-muted" }));
+                children.push(ui.text("Loading enabled ACP harnesses…", { key: "acp-discovery", size: 13, color: "text-muted" }));
             } else if (s.backends.length === 0 && !s.error) {
-                children.push(ui.text("No ACP harnesses are enabled on this server.", { size: 13, color: "text-muted" }));
+                children.push(ui.text("No ACP harnesses are enabled on this server.", { key: "acp-discovery", size: 13, color: "text-muted" }));
             }
 
             if (activeBackend) {
@@ -269,32 +269,73 @@ module.exports = plugin.defineWindow((ctx) => {
                             w: "full",
                             disabled: opening,
                         }),
-                        ui.text("Filtering searches loaded sessions only.", { size: 12, color: "text-muted", wrap: true }),
+                        ui.text("Filtering searches loaded sessions only.", { key: "acp-filter-hint", size: 12, color: "text-muted", wrap: true }),
                     );
                 }
 
                 if (loading && s.sessions.length === 0) {
-                    children.push(ui.text(`Loading ${activeBackend.name} sessions…`, { size: 13, color: "text-muted" }));
+                    children.push(ui.text(`Loading ${activeBackend.name} sessions…`, { key: "acp-list-status", size: 13, color: "text-muted" }));
                 } else if (visible.length > 0) {
                     children.push(
-                        ui.col(
-                            { key: "acp-session-list", w: "full", gap: 4, maxH: 200, shrink: true, minH: 0, scrollY: true },
-                            visible.map((item) =>
-                                ui.button({
-                                    key: `session-${item.sessionId}`,
-                                    text: labels.get(item.sessionId) || item.sessionId,
-                                    variant: item.sessionId === s.selectedSessionId ? "primary" : "ghost",
-                                    w: "full",
-                                    disabled: opening,
-                                    onPress: () => {
-                                        if (state !== s || (s.phase !== "ready" && s.phase !== "listing")) return;
-                                        if (s.selectedBackendID !== activeBackend.id || !s.sessions.includes(item)) return;
-                                        s.selectedSessionId = item.sessionId;
-                                        manualIdEditor.SetText("");
-                                        bump();
+                        ui.listbox(
+                            {
+                                key: "acp-session-list",
+                                label: `${activeBackend.name} sessions`,
+                                focusGroup: true,
+                                w: "full",
+                                gap: 2,
+                                maxH: 200,
+                                shrink: true,
+                                minH: 0,
+                                scrollY: true,
+                            },
+                            visible.map((item) => {
+                                const isSelected = item.sessionId === s.selectedSessionId;
+                                const rowLabel = labels.get(item.sessionId) || item.sessionId;
+                                return ui.option(
+                                    {
+                                        key: `session-${item.sessionId}`,
+                                        direction: "row",
+                                        selected: isSelected,
+                                        label: rowLabel,
+                                        w: "full",
+                                        h: 32,
+                                        px: 10,
+                                        gap: 8,
+                                        radius: 6,
+                                        align: "center",
+                                        fill: isSelected ? "surface-selected" : undefined,
+                                        hover: "surface-hover",
+                                        disabled: opening,
+                                        onPress: () => {
+                                            if (state !== s || (s.phase !== "ready" && s.phase !== "listing")) return;
+                                            if (s.selectedBackendID !== activeBackend.id || !s.sessions.includes(item)) return;
+                                            s.selectedSessionId = item.sessionId;
+                                            manualIdEditor.SetText("");
+                                            bump();
+                                        },
                                     },
-                                }),
-                            ),
+                                    [
+                                        ui.text(rowLabel, {
+                                            key: `session-title-${item.sessionId}`,
+                                            size: 13,
+                                            weight: isSelected ? "medium" : "regular",
+                                            color: "text-base",
+                                            truncate: true,
+                                            shrink: true,
+                                            minW: 0,
+                                            grow: 1,
+                                            dir: "ltr",
+                                        }),
+                                        ui.text(api.shortTail(item.sessionId, 8), {
+                                            key: `session-id-${item.sessionId}`,
+                                            size: 11,
+                                            color: "text-muted",
+                                            dir: "ltr",
+                                        }),
+                                    ],
+                                );
+                            }),
                         ),
                     );
                 } else if (!loading && !s.error) {
@@ -303,17 +344,17 @@ module.exports = plugin.defineWindow((ctx) => {
                             s.supportsList
                                 ? (query ? "No loaded sessions match this filter." : "No saved sessions found in this directory.")
                                 : `${activeBackend.name} does not advertise session listing. Paste an exact session ID below.`,
-                            { size: 13, color: "text-muted" },
+                            { key: "acp-list-status", size: 13, color: "text-muted" },
                         ),
                     );
                 }
 
                 if (selected && manualId === "") {
-                    children.push(ui.text(`Selected ID: ${selected.sessionId}`, { size: 12, color: "text-muted" }));
+                    children.push(ui.text(`Selected ID: ${selected.sessionId}`, { key: "acp-selected-id", size: 12, color: "text-muted" }));
                 }
 
                 children.push(
-                    ui.col({ w: "full", gap: 6 }, [
+                    ui.col({ key: "acp-manual-section", w: "full", gap: 6 }, [
                         ui.text("Or enter exact session ID", { size: 12, weight: "medium", color: "text-chrome" }),
                         ui.field({
                             key: "acp-manual-id",
@@ -323,7 +364,7 @@ module.exports = plugin.defineWindow((ctx) => {
                             disabled: opening,
                             dir: "ltr",
                         }),
-                        ui.text("The harness session attaches and is validated when you send your first prompt.", {
+                        ui.text("Attaches without sending a prompt. The harness checks the session when you first continue it; project matching depends on the harness.", {
                             size: 12, color: "text-muted", wrap: true,
                         }),
                     ]),
@@ -388,7 +429,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 }),
             );
 
-            children.push(ui.row({ w: "full", gap: 8, justify: "end" }, footer));
+            children.push(ui.row({ key: "acp-footer", w: "full", gap: 8, justify: "end" }, footer));
 
             return ui.col({ w: "full", gap: 12, pad: 16, shrink: true, minH: 0 }, children);
         },

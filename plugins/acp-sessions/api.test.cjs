@@ -108,3 +108,9 @@ test("disambiguateLabels expands ID suffixes for matching titles", () => {
     assert.equal(labels.get("sameprefix_2222"), "Fix auth (sameprefix_2)");
     assert.equal(labels.get("unique_9999"), "Docs");
 });
+
+test("shortTail keeps short IDs intact and shows the trailing suffix for long IDs", () => {
+    assert.equal(api.shortTail("ext-1", 8), "ext-1");
+    assert.equal(api.shortTail("01a269c4-7123-7000-8000-abcdef123456", 8), "…ef123456");
+    assert.equal(api.shortTail("sess-scroll-0055", 8), "…oll-0055");
+});

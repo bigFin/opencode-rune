@@ -112,6 +112,12 @@ api.shortID = function shortID(sessionId, length) {
     return sessionId.length <= max ? sessionId : sessionId.slice(0, max);
 };
 
+api.shortTail = function shortTail(sessionId, length) {
+    const max = typeof length === "number" && length > 0 ? length : 8;
+    if (typeof sessionId !== "string") return "";
+    return sessionId.length <= max ? sessionId : `…${sessionId.slice(-max)}`;
+};
+
 api.disambiguateLabels = function disambiguateLabels(sessions) {
     const baseTitle = (s) => (s && typeof s.title === "string" && s.title.trim() !== "" ? s.title.trim() : `Session ${api.shortID(s.sessionId, 8)}`);
     const counts = new Map();
