@@ -3,8 +3,9 @@ use crate::session_menu::{Spot, Target};
 use opencode_i18n::t;
 use rune_kit::{ScrollBar, ScrollBarStyle};
 
-pub(crate) mod fold;
 pub(crate) mod browse;
+mod external;
+pub(crate) mod fold;
 pub(crate) mod list;
 pub(crate) mod projects;
 mod search;
@@ -152,7 +153,11 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     let show_project = selected.is_none();
     let can_create = selected.is_some() || !s.used_projects().is_empty();
     let open = s.kernel.slots.get(&crate::restore::RESTORE).inbox.home_automations;
-    let groups = s.home_groups(selected);
+    let external_only_harness = {
+        let ext = s.kernel.slots.get(&crate::external_sessions::EXTERNAL_SESSIONS);
+        ext.enabled && ext.backend_filter.is_some()
+    };
+    let groups = if external_only_harness { Vec::new() } else { s.home_groups(selected) };
     let nav_ids = std::rc::Rc::new(groups.iter().flat_map(|g| g.shown_ids(open).map(str::to_owned)).collect::<Vec<_>>());
     // Each row: `ps-3 pe-3`, the 16 pt avatar and `gap-1.5` before its labels.
     let labels_w = (width - 12.0 - 12.0 - 16.0 - ROW_GAP).max(0.0);
@@ -166,9 +171,13 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
         .fill(p.bg_base)
         .sticky_top(0.0);
     let home_main = crate::plugin_host::home_main_slots(s, p);
-    let show_new_btn = !groups.is_empty() && can_create;
+    let external_bar = external::filter_bar(s, p);
+    let (ext_buckets, ext_labels, ext_has_more) = external::bucketed_entries(s);
+    let has_any_external = ext_buckets.iter().any(|b| !b.is_empty());
+    let has_above_list = !home_main.is_empty() || external_bar.is_some();
+    let show_new_btn = (!groups.is_empty() || has_any_external) && can_create;
     header = header.child(search::field(s, p, selected, width, window_h, tier == Tier::Narrow, scoped));
-    if show_new_btn && home_main.is_empty() {
+    if show_new_btn && !has_above_list {
         // `absolute right-0 top-[108px] z-20`: on the first group's line, staying while the list
         // scrolls, under the search's results (`z-30`), and after the search in Tab order, as in
         // Desktop's DOM. `right-0` is physical, so it stays on the right right to left as well.
@@ -178,7 +187,16 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     }
 
     // The groups' `pt-1 md:pt-3 pb-16`; the empty state sits straight in the list.
-    let count = groups.len();
+    let active_days: Vec<usize> = (0..3)
+        .filter(|&day| groups.iter().any(|g| g.day == day) || !ext_buckets[day].is_empty())
+        .collect();
+    let count = active_days.len();
+    let older_title = if active_days.iter().all(|&d| d == 2) {
+        t!("sidebar.project.recentSessions")
+    } else {
+        t!("home.sessions.group.older")
+    };
+    let day_titles = [t!("home.sessions.group.today"), t!("home.sessions.group.yesterday"), older_title];
     // While the pointer is on the list its order holds, so no row moves under it (`list.rs`).
     // Every row is a Tab stop of its own, as Desktop's row buttons are; arrows don't move between them.
     let mut list = col().key("groups").role("list").w_full().on_hover_change(|s: &mut App, inside, tx: &mut Tx| s.hold_home_order(inside, tx));
@@ -192,8 +210,10 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
         let index = nav_ids.iter().position(|x| x == &ses.id).unwrap_or(0);
         list_row(s, p, ses, &nav_ids, index, show_project, labels_w, tier)
     };
-    for (n, group) in groups.iter().enumerate() {
-        let title = group.title;
+    let stacked = tier == Tier::Narrow;
+    for (n, &day) in active_days.iter().enumerate() {
+        let group = groups.iter().find(|g| g.day == day);
+        let title = group.map_or(day_titles[day], |g| g.title);
         // `sticky h-7 ps-1.5 md:ps-3`, the label `text-muted [font-weight:440]`.
         let mut head = row()
             .key(format!("h-{title}"))
@@ -217,18 +237,49 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
         // `gap-px pt-2 md:pt-4`, `mb-6` but the last. Rows are the list's own children, so one
         // that changes day glides to its new group rather than leaving one and entering another.
         list = list.child(head).child(el().key(format!("pad-{title}")).w_full().h(if tier == Tier::Narrow { 8.0 } else { 16.0 }));
-        for ses in &group.rows {
-            list = list.child(row_of(ses).mb(1.0));
+
+        // Merge OpenCode sessions and external harness sessions chronologically (newest first) within the day.
+        enum MergedRow<'a> {
+            Native(&'a SessionInfo),
+            External(&'a crate::external_sessions::ExternalEntry),
         }
-        for f in &group.folds {
-            let folded = if open { f.sessions.iter().map(|ses| row_of(ses)).collect() } else { vec![] };
-            list = list.child(fold::view(p, title, f, open, folded, tier).mb(1.0));
+        let mut merged: Vec<(i64, usize, MergedRow<'_>)> = Vec::new();
+        if let Some(g) = group {
+            for (idx, ses) in g.rows.iter().enumerate() {
+                merged.push((s.recent_page.active_ms(ses), idx, MergedRow::Native(ses)));
+            }
+        }
+        let ext_base = merged.len();
+        for (idx, ext_entry) in ext_buckets[day].iter().enumerate() {
+            merged.push((ext_entry.session.updated_ms.unwrap_or(i64::MIN), ext_base + idx, MergedRow::External(ext_entry)));
+        }
+        merged.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, _, item) in merged {
+            match item {
+                MergedRow::Native(ses) => {
+                    list = list.child(row_of(ses).mb(1.0));
+                }
+                MergedRow::External(ext_entry) => {
+                    let key = (ext_entry.backend_id.as_str(), ext_entry.session.session_id.as_str());
+                    let label = ext_labels.get(&key).map(String::as_str).unwrap_or(ext_entry.session.session_id.as_str());
+                    list = list.child(external::external_row(s, p, ext_entry, label, show_project, stacked).mb(1.0));
+                }
+            }
+        }
+        if let Some(g) = group {
+            for f in &g.folds {
+                let folded = if open { f.sessions.iter().map(|ses| row_of(ses)).collect() } else { vec![] };
+                list = list.child(fold::view(p, title, f, open, folded, tier).mb(1.0));
+            }
         }
         if n + 1 < count {
             list = list.child(el().key(format!("end-{title}")).w_full().h(23.0));
         }
     }
-    let filtering = s.settings.home_search() && !s.search.text.trim().is_empty();
+    if ext_has_more {
+        list = list.child(external::load_more_row(s, p));
+    }
+    let filtering = s.home_search_inline() && !s.search.text.trim().is_empty();
     if count == 0 && filtering && !s.home_search_loading() {
         let query = s.search.text.trim();
         list = list.child(text(t!("home.sessions.search.noResults", query = query)).key("home-search-empty").font(UI).color(p.muted).px(8.0).pt(24.0));
@@ -266,9 +317,9 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     };
     // `HomeSessionsView`'s `<section>` reveals the page's thumb (`thumbHoverTarget`). Only the
     // wide grid caps it (`lg:grid-cols-[280px_minmax(0,720px)]`); below that it takes the grid.
-    // When `home.main` slots are present, anchor `new_session_button` to the top of the session
-    // list instead of hanging it off the sticky search header over the plugin slot content.
-    let list = if show_new_btn && !home_main.is_empty() {
+    // When `home.main` slots or the external filter bar are present, anchor `new_session_button`
+    // to the top of the session list instead of hanging it off the sticky search header.
+    let list = if show_new_btn && has_above_list {
         let btn_top = if tier == Tier::Narrow { 4.0 } else { 12.0 };
         col().key("home-list-wrap").w_full().child(list).child(new_session_button(p).pin(None, Some(btn_top), Some(0.0), None))
     } else {
@@ -278,6 +329,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     let column = if tier == Tier::Wide { column.max_w(SESSIONS_MAX) } else { column };
     column
         .child(header)
+        .children(external_bar)
         .children((!home_main.is_empty()).then(|| col().key("plugin-home-main").w_full().pb(12.0).gap(8.0).children(home_main)))
         .child(list)
         .scroll_bar_hover("home")

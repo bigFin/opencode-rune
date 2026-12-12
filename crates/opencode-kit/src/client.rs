@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::model::{self, Delivery, Pending, SessionInfo};
 use crate::wire_error::{WireError, WireKind};
 
+pub mod acp;
 mod automations;
 pub mod browser_rpc;
 mod downloads;
@@ -49,6 +50,7 @@ pub mod web;
 mod wire;
 mod worker;
 
+pub use acp::{AcpBackend, AcpEndpoint, AcpExternalSession, AcpOpenResult, AcpSessionList, is_acp_endpoint_unsupported, parse_rfc3339_ms};
 pub use automations::{AutomationEndpoint, is_automation_endpoint_unsupported};
 pub use downloads::{export_filename, save_download, set_download_dir};
 pub use hub::{EventHub, HUB_AT, connect_workers, heard_at};
