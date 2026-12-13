@@ -612,6 +612,7 @@ fn home_region(s: &App, p: &Pal, panel_sz: [f32; 2], win_sz: [f32; 2]) -> El {
             crate::projects::home::store_version(),
             opencode_kit::model::project_sandboxes_version(),
             s.session_search.version(),
+            crate::external_sessions::version(s),
         ),
         crate::plugin_host::ui::slots::slot_surfaces_version(s, opencode_plugin_spec::SlotName::HomeMain),
         ["home", "home-projects-scroll", "home-projects-menu-scroll", "home-search-list", "browse-projects-scroll"]

@@ -41,7 +41,7 @@ impl HomeSearchHost for App {
     }
 
     fn search_inline(&self) -> bool {
-        self.settings.home_search()
+        self.home_search_inline()
     }
 
     fn live_server(&self) -> Option<Server> {

@@ -297,6 +297,7 @@ impl Feature<App> for WorkspaceToolsFeature {
             .register_slot(&crate::start_location::SERVER_DIRECTORIES)
             .register_slot(&crate::fulltext::FULLTEXT)
             .register_slot(&crate::home_search::HOME_SEARCH)
+            .register_slot(&crate::external_sessions::EXTERNAL_SESSIONS)
             .register_slot(&crate::rune_mcp::RUNE_MCP);
         builder.add_command(
             CommandEntry::<App>::from_key(
@@ -335,6 +336,11 @@ impl Feature<App> for WorkspaceToolsFeature {
             crate::tick::stage::DERIVE_SEARCH,
             "workspace_tools.home_search",
             |s, _, tx| s.poll_home_search(tx),
+        );
+        builder.schedule(
+            crate::tick::stage::DERIVE_SEARCH,
+            "workspace_tools.external_sessions",
+            |s, _, tx| s.poll_external_sessions(tx),
         );
         builder.schedule(
             crate::tick::stage::DERIVE_COMPOSER,
