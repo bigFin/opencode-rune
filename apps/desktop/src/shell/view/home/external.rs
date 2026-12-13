@@ -431,6 +431,47 @@ pub(super) fn external_row(
         .child(badge)
 }
 
+/// Merge OpenCode sessions and external harness sessions chronologically (newest first) within a day.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_day_rows<'a>(
+    s: &App,
+    p: &Pal,
+    mut list: El,
+    native_rows: &[&'a opencode_kit::model::SessionInfo],
+    external_rows: &[&'a ExternalEntry],
+    ext_labels: &HashMap<(&'a str, &'a str), String>,
+    show_project: bool,
+    stacked: bool,
+    row_of: &impl Fn(&opencode_kit::model::SessionInfo) -> El,
+) -> El {
+    enum MergedRow<'b> {
+        Native(&'b opencode_kit::model::SessionInfo),
+        External(&'b ExternalEntry),
+    }
+    let mut merged: Vec<(i64, usize, MergedRow<'a>)> = Vec::with_capacity(native_rows.len() + external_rows.len());
+    for (idx, &ses) in native_rows.iter().enumerate() {
+        merged.push((s.recent_page.active_ms(ses), idx, MergedRow::Native(ses)));
+    }
+    let ext_base = merged.len();
+    for (idx, &ext_entry) in external_rows.iter().enumerate() {
+        merged.push((ext_entry.session.updated_ms.unwrap_or(i64::MIN), ext_base + idx, MergedRow::External(ext_entry)));
+    }
+    merged.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, item) in merged {
+        match item {
+            MergedRow::Native(ses) => {
+                list = list.child(row_of(ses).mb(1.0));
+            }
+            MergedRow::External(ext_entry) => {
+                let key = (ext_entry.backend_id.as_str(), ext_entry.session.session_id.as_str());
+                let label = ext_labels.get(&key).map(String::as_str).unwrap_or(ext_entry.session.session_id.as_str());
+                list = list.child(external_row(s, p, ext_entry, label, show_project, stacked).mb(1.0));
+            }
+        }
+    }
+    list
+}
+
 /// Quiet pagination row at the bottom of the All-sessions list when more external pages exist.
 pub(super) fn load_more_row(s: &App, p: &Pal) -> El {
     let loading = s.kernel.slots.get(&EXTERNAL_SESSIONS).loading_more;

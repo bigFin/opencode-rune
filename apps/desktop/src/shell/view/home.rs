@@ -238,34 +238,17 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
         // that changes day glides to its new group rather than leaving one and entering another.
         list = list.child(head).child(el().key(format!("pad-{title}")).w_full().h(if tier == Tier::Narrow { 8.0 } else { 16.0 }));
 
-        // Merge OpenCode sessions and external harness sessions chronologically (newest first) within the day.
-        enum MergedRow<'a> {
-            Native(&'a SessionInfo),
-            External(&'a crate::external_sessions::ExternalEntry),
-        }
-        let mut merged: Vec<(i64, usize, MergedRow<'_>)> = Vec::new();
-        if let Some(g) = group {
-            for (idx, ses) in g.rows.iter().enumerate() {
-                merged.push((s.recent_page.active_ms(ses), idx, MergedRow::Native(ses)));
-            }
-        }
-        let ext_base = merged.len();
-        for (idx, ext_entry) in ext_buckets[day].iter().enumerate() {
-            merged.push((ext_entry.session.updated_ms.unwrap_or(i64::MIN), ext_base + idx, MergedRow::External(ext_entry)));
-        }
-        merged.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        for (_, _, item) in merged {
-            match item {
-                MergedRow::Native(ses) => {
-                    list = list.child(row_of(ses).mb(1.0));
-                }
-                MergedRow::External(ext_entry) => {
-                    let key = (ext_entry.backend_id.as_str(), ext_entry.session.session_id.as_str());
-                    let label = ext_labels.get(&key).map(String::as_str).unwrap_or(ext_entry.session.session_id.as_str());
-                    list = list.child(external::external_row(s, p, ext_entry, label, show_project, stacked).mb(1.0));
-                }
-            }
-        }
+        list = external::append_day_rows(
+            s,
+            p,
+            list,
+            group.map_or(&[][..], |g| g.rows.as_slice()),
+            &ext_buckets[day],
+            &ext_labels,
+            show_project,
+            stacked,
+            &row_of,
+        );
         if let Some(g) = group {
             for f in &g.folds {
                 let folded = if open { f.sessions.iter().map(|ses| row_of(ses)).collect() } else { vec![] };
