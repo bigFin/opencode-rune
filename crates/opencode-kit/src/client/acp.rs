@@ -76,54 +76,58 @@ fn non_empty(v: &Value, key: &str) -> Option<String> {
 /// Parses an RFC 3339 / ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`) into
 /// Unix epoch milliseconds without pulling in extra date crates.
 pub fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
-    let s = raw.trim();
-    if s.len() < 20 {
+    fn digits(bytes: &[u8]) -> Option<i64> {
+        bytes.iter().try_fold(0, |n, &b| b.is_ascii_digit().then(|| n * 10 + i64::from(b - b'0')))
+    }
+
+    let b = raw.as_bytes();
+    if b.len() < 20 || !b.is_ascii() {
         return None;
     }
-    let b = s.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') || b[13] != b':' || b[16] != b':' {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: i64 = s[5..7].parse().ok()?;
-    let day: i64 = s[8..10].parse().ok()?;
-    let hour: i64 = s[11..13].parse().ok()?;
-    let minute: i64 = s[14..16].parse().ok()?;
-    let second: i64 = s[17..19].parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    let year = digits(&b[..4])?;
+    let month = digits(&b[5..7])?;
+    let day = digits(&b[8..10])?;
+    let hour = digits(&b[11..13])?;
+    let minute = digits(&b[14..16])?;
+    let second = digits(&b[17..19])?;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + i64::from(year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)),
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
-    let mut rest = &s[19..];
+    let mut rest = &b[19..];
     let mut millis: i64 = 0;
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
+    if let [b'.', after_dot @ ..] = rest {
+        let count = after_dot.iter().take_while(|b| b.is_ascii_digit()).count();
+        if count == 0 {
             return None;
         }
-        let frac = &after_dot[..digits];
         let mut scale = 100i64;
-        for ch in frac.bytes().take(3) {
+        for &ch in after_dot[..count].iter().take(3) {
             millis += i64::from(ch - b'0') * scale;
             scale /= 10;
         }
-        rest = &after_dot[digits..];
+        rest = &after_dot[count..];
     }
-    let offset_secs: i64 = if rest == "Z" || rest == "z" {
-        0
-    } else if let Some(sign) = rest.bytes().next().filter(|&c| c == b'+' || c == b'-') {
-        let tz = &rest[1..];
-        if tz.len() != 5 || tz.as_bytes()[2] != b':' {
-            return None;
+    let offset_secs = match rest {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let hours = digits(&[*h1, *h2])?;
+            let minutes = digits(&[*m1, *m2])?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let secs = hours * 3600 + minutes * 60;
+            if *sign == b'+' { secs } else { -secs }
         }
-        let tz_h: i64 = tz[0..2].parse().ok()?;
-        let tz_m: i64 = tz[3..5].parse().ok()?;
-        if tz_h > 23 || tz_m > 59 {
-            return None;
-        }
-        let secs = tz_h * 3600 + tz_m * 60;
-        if sign == b'+' { secs } else { -secs }
-    } else {
-        return None;
+        _ => return None,
     };
 
     // Howard Hinnant's civil-from-days inverse (`days_from_civil`), valid for all proleptic Gregorian dates.
@@ -171,7 +175,7 @@ fn parse_session_list(v: &Value) -> AcpSessionList {
                     let session_id = non_empty(item, "sessionId")?;
                     let cwd = non_empty(item, "cwd").unwrap_or_default();
                     let title = non_empty(item, "title");
-                    let updated_at = non_empty(item, "updatedAt");
+                    let updated_at = item.get("updatedAt").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
                     let updated_ms = updated_at.as_deref().and_then(parse_rfc3339_ms);
                     Some(AcpExternalSession { session_id, cwd, title, updated_at, updated_ms })
                 })
@@ -252,87 +256,4 @@ impl Server {
         let v = self.write_within("POST", &path, Some(body), Duration::from_secs(30))?;
         parse_open_result(&path, &v, backend_id, trimmed)
     }
-}
-
-/// First `max` Unicode scalar values of an external session ID.
-pub fn short_prefix(id: &str, max: usize) -> String {
-    let chars: Vec<char> = id.chars().collect();
-    if chars.len() <= max {
-        id.to_owned()
-    } else {
-        chars[..max].iter().collect()
-    }
-}
-
-/// Last `max` Unicode scalar values of an external session ID, prefixed with `…` if truncated.
-pub fn short_tail(id: &str, max: usize) -> String {
-    let chars: Vec<char> = id.chars().collect();
-    if chars.len() <= max {
-        id.to_owned()
-    } else {
-        let tail: String = chars[chars.len() - max..].iter().collect();
-        format!("…{tail}")
-    }
-}
-
-/// Display title for an external ACP session, falling back to a short session-ID label when blank.
-pub fn base_title(session: &AcpExternalSession) -> String {
-    match session.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        Some(t) => t.to_owned(),
-        None => format!("Session {}", short_prefix(&session.session_id, 8)),
-    }
-}
-
-/// Disambiguate colliding external session titles by appending the shortest unique ID prefix
-/// (starting at 8 chars, expanding in 4-char steps until distinct from every same-title sibling).
-pub fn disambiguated_titles<'a>(
-    items: &[(&'a str, &'a AcpExternalSession)],
-) -> std::collections::HashMap<(&'a str, &'a str), String> {
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for &(_, session) in items {
-        *counts.entry(base_title(session)).or_insert(0) += 1;
-    }
-    let mut labels = std::collections::HashMap::with_capacity(items.len());
-    for &(backend_id, session) in items {
-        let title = base_title(session);
-        let key = (backend_id, session.session_id.as_str());
-        if counts.get(&title).copied().unwrap_or(0) <= 1 {
-            labels.insert(key, title);
-            continue;
-        }
-        let id = session.session_id.as_str();
-        let siblings: Vec<&str> = items
-            .iter()
-            .filter(|&&(other_backend, other_session)| {
-                (other_backend, other_session.session_id.as_str()) != key && base_title(other_session) == title
-            })
-            .map(|&(_, other_session)| other_session.session_id.as_str())
-            .collect();
-        let id_len = id.chars().count();
-        let mut len = 8usize;
-        while len < id_len && siblings.iter().any(|other| short_prefix(other, len) == short_prefix(id, len)) {
-            len += 4;
-        }
-        labels.insert(key, format!("{title} ({})", short_prefix(id, len)));
-    }
-    labels
-}
-
-/// Case-insensitive substring match against title, session ID, backend ID/name, or folder basename.
-pub fn matches_external_query(
-    backend_id: &str,
-    backend_name: &str,
-    directory: &str,
-    session: &AcpExternalSession,
-    query_lower: &str,
-) -> bool {
-    let folder = crate::path::basename(directory).to_lowercase();
-    session
-        .title
-        .as_deref()
-        .is_some_and(|t| t.to_lowercase().contains(query_lower))
-        || session.session_id.to_lowercase().contains(query_lower)
-        || backend_name.to_lowercase().contains(query_lower)
-        || backend_id.to_lowercase().contains(query_lower)
-        || folder.contains(query_lower)
 }
