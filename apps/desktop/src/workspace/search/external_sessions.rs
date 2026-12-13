@@ -33,16 +33,24 @@ pub(crate) struct ExternalEntry {
     pub backend_id: String,
     pub backend_name: String,
     pub directory: String,
+    pub account_context: Option<String>,
     pub session: AcpExternalSession,
 }
 
 impl ExternalEntry {
-    fn new(backend_id: &str, backend_name: &str, dir: &str, session: AcpExternalSession) -> Self {
+    fn new(
+        backend_id: &str,
+        backend_name: &str,
+        dir: &str,
+        account_context: Option<String>,
+        session: AcpExternalSession,
+    ) -> Self {
         let cwd = opencode_kit::path::trim(session.cwd.trim());
         Self {
             backend_id: backend_id.to_owned(),
             backend_name: backend_name.to_owned(),
             directory: if cwd.is_empty() { dir } else { cwd }.to_owned(),
+            account_context,
             session,
         }
     }
@@ -167,6 +175,7 @@ struct OpenRequest {
     directory: String,
     id: String,
     title: Option<String>,
+    account_context: Option<String>,
     from_attach: bool,
     background: bool,
 }
@@ -498,7 +507,16 @@ impl App {
         } else if id.is_empty() {
             Err("Enter an external session ID.".to_owned())
         } else if let Some(directory) = scope.directories.first() {
-            Ok(OpenRequest { key: "home-external-attach-open".into(), backend, directory: directory.clone(), id: id.to_owned(), title: None, from_attach: true, background: false })
+            Ok(OpenRequest {
+                key: "home-external-attach-open".into(),
+                backend,
+                directory: directory.clone(),
+                id: id.to_owned(),
+                title: None,
+                account_context: None,
+                from_attach: true,
+                background: false,
+            })
         } else {
             Err("Select a project before attaching an external session.".to_owned())
         };
@@ -513,8 +531,14 @@ impl App {
         // A row from a prior refresh cannot submit if it disappeared from the active list.
         let Some(entry) = data.entries.iter().find(|e| e.identity() == entry.identity()) else { return };
         let request = OpenRequest {
-            key: entry.open_key(), backend: entry.backend_id.clone(), directory: entry.directory.clone(),
-            id: entry.session.session_id.clone(), title: entry.session.title.clone(), from_attach: false, background,
+            key: entry.open_key(),
+            backend: entry.backend_id.clone(),
+            directory: entry.directory.clone(),
+            id: entry.session.session_id.clone(),
+            title: entry.session.title.clone(),
+            account_context: entry.account_context.clone(),
+            from_attach: false,
+            background,
         };
         self.step_external(Event::Open { scope: scope.clone(), request: Ok(request) }, tx);
     }
@@ -559,7 +583,17 @@ impl App {
                     Box::new(move |s, tx| s.resolve_external(scope, attempt, result, tx))
                 }),
                 Effect::Open { scope, attempt, request } => self.job(move |server| {
-                    let result = Completion::Open(server.open_acp_session(&request.backend, &request.directory, &request.id, request.title.as_deref()).map_err(|err| err.to_string()));
+                    let result = Completion::Open(
+                        server
+                            .open_acp_session(
+                                &request.backend,
+                                &request.directory,
+                                &request.id,
+                                request.title.as_deref(),
+                                request.account_context.as_deref(),
+                            )
+                            .map_err(|err| err.to_string()),
+                    );
                     Box::new(move |s, tx| s.resolve_external(scope, attempt, result, tx))
                 }),
                 Effect::Opened { id, from_attach, background } => {
@@ -607,7 +641,13 @@ fn fetch(server: &Server, directories: &[String]) -> Result<AcpEndpoint<ReadyDat
                     if let Some(cursor) = page.next_cursor {
                         data.more_targets.push(MoreTarget { backend_id: backend.id.clone(), backend_name: backend.name.clone(), directory: dir.clone(), cursor });
                     }
-                    merge_entries(&mut data.entries, page.sessions.into_iter().map(|s| ExternalEntry::new(&backend.id, &backend.name, dir, s)));
+                    let account_context = page.account_context;
+                    merge_entries(
+                        &mut data.entries,
+                        page.sessions
+                            .into_iter()
+                            .map(|s| ExternalEntry::new(&backend.id, &backend.name, dir, account_context.clone(), s)),
+                    );
                 }
                 Ok(_) => { unlistable.insert(backend.id.clone()); }
                 Err(err) => { data.partial_error.get_or_insert_with(|| format!("{} ({dir}): {err}", backend.name)); }
@@ -631,7 +671,12 @@ fn fetch_more(server: &Server, targets: Vec<MoreTarget>) -> MoreData {
             Ok(page) => {
                 out.consumed.insert(target.key());
                 if page.supports_list {
-                    out.entries.extend(page.sessions.into_iter().map(|s| ExternalEntry::new(&target.backend_id, &target.backend_name, &target.directory, s)));
+                    let account_context = page.account_context;
+                    out.entries.extend(
+                        page.sessions.into_iter().map(|s| {
+                            ExternalEntry::new(&target.backend_id, &target.backend_name, &target.directory, account_context.clone(), s)
+                        }),
+                    );
                     if let Some(cursor) = page.next_cursor {
                         target.cursor = cursor;
                         out.next.push(target);

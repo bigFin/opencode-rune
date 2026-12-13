@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{Server, encode_component};
 use crate::integration::location_query;
@@ -43,6 +43,7 @@ pub struct AcpSessionList {
     pub supports_list: bool,
     pub sessions: Vec<AcpExternalSession>,
     pub next_cursor: Option<String>,
+    pub account_context: Option<String>,
 }
 
 /// Response payload from `POST /api/experimental/acp/backends/:backend/sessions/open`.
@@ -69,6 +70,14 @@ fn non_empty(v: &Value, key: &str) -> Option<String> {
     v.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Preserves opaque server-issued strings (session IDs, pagination cursors, account tokens) verbatim.
+fn non_empty_raw(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
@@ -164,7 +173,8 @@ fn parse_backends(v: &Value) -> Vec<AcpBackend> {
 fn parse_session_list(v: &Value) -> AcpSessionList {
     let data = v.get("data").unwrap_or(&Value::Null);
     let supports_list = data.get("supportsList").and_then(Value::as_bool).unwrap_or(false);
-    let next_cursor = non_empty(data, "nextCursor");
+    let next_cursor = non_empty_raw(data, "nextCursor");
+    let account_context = non_empty_raw(data, "accountContext");
     let sessions = data
         .get("sessions")
         .and_then(Value::as_array)
@@ -172,17 +182,17 @@ fn parse_session_list(v: &Value) -> AcpSessionList {
             items
                 .iter()
                 .filter_map(|item| {
-                    let session_id = non_empty(item, "sessionId")?;
+                    let session_id = non_empty_raw(item, "sessionId").filter(|s| !s.trim().is_empty())?;
                     let cwd = non_empty(item, "cwd").unwrap_or_default();
                     let title = non_empty(item, "title");
-                    let updated_at = item.get("updatedAt").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                    let updated_at = non_empty_raw(item, "updatedAt");
                     let updated_ms = updated_at.as_deref().and_then(parse_rfc3339_ms);
                     Some(AcpExternalSession { session_id, cwd, title, updated_at, updated_ms })
                 })
                 .collect()
         })
         .unwrap_or_default();
-    AcpSessionList { supports_list, sessions, next_cursor }
+    AcpSessionList { supports_list, sessions, next_cursor, account_context }
 }
 
 fn parse_open_result(
@@ -203,7 +213,7 @@ fn parse_open_result(
     Ok(AcpOpenResult {
         created: v.get("created").and_then(Value::as_bool).unwrap_or(false),
         backend_id: non_empty(v, "backendID").unwrap_or_else(|| fallback_backend.to_owned()),
-        external_session_id: non_empty(v, "externalSessionId").unwrap_or_else(|| fallback_external.to_owned()),
+        external_session_id: non_empty_raw(v, "externalSessionId").unwrap_or_else(|| fallback_external.to_owned()),
         session_id,
         directory,
     })
@@ -236,24 +246,29 @@ impl Server {
     }
 
     /// `POST /api/experimental/acp/backends/:backend/sessions/open` for `dir`.
+    /// Preserves `session_id` verbatim so server-issued opaque IDs round-trip unchanged.
     pub fn open_acp_session(
         &self,
         backend_id: &str,
         dir: &str,
         session_id: &str,
         title: Option<&str>,
+        account_context: Option<&str>,
     ) -> Result<AcpOpenResult, WireError> {
-        let trimmed = session_id.trim();
         let path = format!(
             "/api/experimental/acp/backends/{}/sessions/open{}",
             encode_component(backend_id),
             location_query(Some(dir)),
         );
-        let body = match title.map(str::trim).filter(|t| !t.is_empty()) {
-            Some(t) => json!({ "sessionId": trimmed, "title": t }),
-            None => json!({ "sessionId": trimmed }),
-        };
-        let v = self.write_within("POST", &path, Some(body), Duration::from_secs(30))?;
-        parse_open_result(&path, &v, backend_id, trimmed)
+        let mut obj = serde_json::Map::new();
+        obj.insert("sessionId".to_owned(), Value::String(session_id.to_owned()));
+        if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+            obj.insert("title".to_owned(), Value::String(t.to_owned()));
+        }
+        if let Some(ctx) = account_context.filter(|c| !c.is_empty()) {
+            obj.insert("accountContext".to_owned(), Value::String(ctx.to_owned()));
+        }
+        let v = self.write_within("POST", &path, Some(Value::Object(obj)), Duration::from_secs(30))?;
+        parse_open_result(&path, &v, backend_id, session_id)
     }
 }
