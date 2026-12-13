@@ -108,7 +108,9 @@ pub(crate) fn home(s: &App, p: &Pal, [panel_w, panel_h]: [f32; 2], window: [f32;
     let grid_max = if scope { SCOPED_MAX } else { GRID_MAX };
     let grid_w = panel.min(grid_max) - 2.0 * pad;
     let column_w = if tier == Tier::Wide && !scope { (grid_w - PROJECTS_W - GRID_GAP).min(SESSIONS_MAX) } else { grid_w };
-    let sessions = sessions_column(s, p, selected, tier, scope, column_w, window_h);
+    let external_scope = crate::external_sessions::view_scope(s);
+    let sticky_top = tier.header_top() + external::bar_height(s, external_scope.as_ref());
+    let sessions = sessions_column(s, p, selected, tier, scope, column_w, window_h, sticky_top, external_scope.as_ref());
     let grid = match tier {
         _ if scope => col().key("home-grid").w_full().max_w(SCOPED_MAX).px(pad).child(sessions),
         Tier::Wide => row().key("home-grid").w_full().max_w(GRID_MAX).px(pad).gap(GRID_GAP).child(projects::column(s, p, selected, true, panel_h)).child(sessions),
@@ -121,7 +123,7 @@ pub(crate) fn home(s: &App, p: &Pal, [panel_w, panel_h]: [f32; 2], window: [f32;
     // The thumb sits in the sessions column's 12 pt gutter under its sticky header, in a track as
     // long as the page below it, shown while the pointer is on that column (`route.tsx:34-40`,
     // `sessions/view.tsx`'s `home-session-scroll-track`).
-    let bar = ScrollBarStyle::scroll_view(crate::palette::kit(p)).hover_target().track_offset(tier.header_top(), gutter_end(panel, grid_max, pad));
+    let bar = ScrollBarStyle::scroll_view(crate::palette::kit(p)).hover_target().track_offset(sticky_top, gutter_end(panel, grid_max, pad));
     let scroller = session_view::scroller::scroller("home")
         .bar(session_view::scroller::Bar::Styled(bar))
         .build::<App>(p, viewport, col().key("home-content").w_full().items_center().child(grid))
@@ -149,14 +151,12 @@ fn gutter_end(panel: f32, grid_max: f32, pad: f32) -> f32 {
 }
 
 /// `HomeSessionsView`: the sticky search header, then the sessions grouped by day.
-fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Tier, scoped: bool, width: f32, window_h: f32) -> El {
+#[allow(clippy::too_many_arguments)]
+fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Tier, scoped: bool, width: f32, window_h: f32, sticky_top: f32, external_scope: Option<&crate::external_sessions::Scope>) -> El {
     let show_project = selected.is_none();
     let can_create = selected.is_some() || !s.used_projects().is_empty();
     let open = s.kernel.slots.get(&crate::restore::RESTORE).inbox.home_automations;
-    let external_only_harness = {
-        let ext = s.kernel.slots.get(&crate::external_sessions::EXTERNAL_SESSIONS);
-        ext.enabled && ext.backend_filter.is_some()
-    };
+    let external_only_harness = external::backend_filter(s, external_scope).is_some();
     let groups = if external_only_harness { Vec::new() } else { s.home_groups(selected) };
     let nav_ids = std::rc::Rc::new(groups.iter().flat_map(|g| g.shown_ids(open).map(str::to_owned)).collect::<Vec<_>>());
     // Each row: `ps-3 pe-3`, the 16 pt avatar and `gap-1.5` before its labels.
@@ -171,19 +171,20 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
         .fill(p.bg_base)
         .sticky_top(0.0);
     let home_main = crate::plugin_host::home_main_slots(s, p);
-    let external_bar = external::filter_bar(s, p);
-    let (ext_buckets, ext_labels, ext_has_more) = external::bucketed_entries(s);
+    let (ext_buckets, ext_has_more) = external::bucketed_entries(s, external_scope);
+    let ext_labels = crate::external_sessions::disambiguated_titles(&ext_buckets.iter().flatten().copied().collect::<Vec<_>>());
     let has_any_external = ext_buckets.iter().any(|b| !b.is_empty());
-    let has_above_list = !home_main.is_empty() || external_bar.is_some();
+    let has_above_list = !home_main.is_empty();
     let show_new_btn = (!groups.is_empty() || has_any_external) && can_create;
-    header = header.child(search::field(s, p, selected, width, window_h, tier == Tier::Narrow, scoped));
+    header = header.child(search::field(s, p, selected, width, window_h, tier == Tier::Narrow, scoped, external_scope).paint_order(1))
+        .children(external::filter_bar(s, p, external_scope));
     if show_new_btn && !has_above_list {
         // `absolute right-0 top-[108px] z-20`: on the first group's line, staying while the list
         // scrolls, under the search's results (`z-30`), and after the search in Tab order, as in
         // Desktop's DOM. `right-0` is physical, so it stays on the right right to left as well.
         // Pinned to the line's end, which mirrors: Desktop's `right-0` stays physical in a right-to-left
         // interface and lands on the first group's name; this sits at the left, clear of it.
-        header = header.child(new_session_button(p).pin(None, Some(tier.header_top()), Some(0.0), None).paint_order(-1));
+        header = header.child(new_session_button(p).pin(None, Some(sticky_top), Some(0.0), None).paint_order(-1));
     }
 
     // The groups' `pt-1 md:pt-3 pb-16`; the empty state sits straight in the list.
@@ -222,7 +223,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
             .pl(if tier == Tier::Narrow { 6.0 } else { 12.0 })
             .center_y()
             .fill(p.bg_base)
-            .sticky_top(tier.header_top())
+            .sticky_top(sticky_top)
             .stuck_fade(16.0, 16.0)
             .child(text(title).font(HOME).color(p.muted));
         if n == 0 {
@@ -245,6 +246,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
             group.map_or(&[][..], |g| g.rows.as_slice()),
             &ext_buckets[day],
             &ext_labels,
+            external_scope,
             show_project,
             stacked,
             &row_of,
@@ -259,14 +261,14 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
             list = list.child(el().key(format!("end-{title}")).w_full().h(23.0));
         }
     }
-    if ext_has_more {
-        list = list.child(external::load_more_row(s, p));
+    if let Some(scope) = external_scope.filter(|_| ext_has_more) {
+        list = list.child(external::load_more_row(s, p, scope));
     }
     let filtering = s.home_search_inline() && !s.search.text.trim().is_empty();
-    if count == 0 && filtering && !s.home_search_loading() {
+    if count == 0 && !ext_has_more && filtering && !s.home_search_loading() {
         let query = s.search.text.trim();
         list = list.child(text(t!("home.sessions.search.noResults", query = query)).key("home-search-empty").font(UI).color(p.muted).px(8.0).pt(24.0));
-    } else if count == 0 && !crate::launch::waiting(s) {
+    } else if count == 0 && !ext_has_more && !crate::launch::waiting(s) {
         list = list.child(empty(p, can_create));
     }
     // The focused server's list phase (`load-machine.ts`): placeholder rows while it connects, a
@@ -300,7 +302,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     };
     // `HomeSessionsView`'s `<section>` reveals the page's thumb (`thumbHoverTarget`). Only the
     // wide grid caps it (`lg:grid-cols-[280px_minmax(0,720px)]`); below that it takes the grid.
-    // When `home.main` slots or the external filter bar are present, anchor `new_session_button`
+    // When `home.main` slots are present, anchor `new_session_button`
     // to the top of the session list instead of hanging it off the sticky search header.
     let list = if show_new_btn && has_above_list {
         let btn_top = if tier == Tier::Narrow { 4.0 } else { 12.0 };
@@ -312,7 +314,6 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     let column = if tier == Tier::Wide { column.max_w(SESSIONS_MAX) } else { column };
     column
         .child(header)
-        .children(external_bar)
         .children((!home_main.is_empty()).then(|| col().key("plugin-home-main").w_full().pb(12.0).gap(8.0).children(home_main)))
         .child(list)
         .scroll_bar_hover("home")

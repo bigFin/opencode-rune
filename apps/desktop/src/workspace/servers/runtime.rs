@@ -683,6 +683,7 @@ fn refit(s: &mut App) {
         s.launch.forget(key.as_str());
         s.services.server_links.forget(key.as_str());
         s.forget_server_caches(&key, &old_base);
+        s.invalidate_external_sessions(&key);
     }
     let key = s.checkout.slot.active.clone();
     let probing_own = key.is_sidecar() && matches!(s.launch.phase(key.as_str()), Some(crate::launch::Phase::Probing { .. }));
@@ -699,6 +700,7 @@ fn refit(s: &mut App) {
         s.checkout.state_untracked().snap_stamps.forget(&key);
         peer::enter(s);
         s.forget_server_caches(&key, &old_base);
+        s.invalidate_external_sessions(&key);
     }
     if let Some(l) = listed.iter().find(|l| l.key == key) {
         s.checkout.slot.meta.listing = Listing::Listed(l.attempt);
