@@ -47,6 +47,7 @@ pub(super) fn collect(
     let search = crate::home_search::estimated_bytes(app, seen_bytes, session_heap_bytes)
         .saturating_add(crate::fulltext::estimated_bytes(app, seen_bytes, session_heap_bytes));
     push("app.search", search);
+    push("app.external_sessions", crate::external_sessions::estimated_bytes(app));
     if let Some(add_menu) = app.kernel.slots.try_untracked(&crate::add_menu::ADD_MENU) {
         push("app.add_menu", add_menu.estimated_bytes());
     }

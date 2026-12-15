@@ -1,0 +1,747 @@
+//! Home's scoped external ACP session list and lazy wrapper-session opens.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
+
+use opencode_kit::client::acp::{AcpOpenResult, AcpSessionList};
+use opencode_kit::client::{AcpBackend, AcpEndpoint, AcpExternalSession, Server};
+use opencode_kit::servers::ServerKey;
+use rune::machine::{Attempt, Effects, Seq};
+use rune::{TextEdit, Tracked, Tx};
+
+use crate::{App, Route, Source};
+
+mod pages;
+use pages::{Batch, ReadyData, Request, Reset, failure, fetch, fetch_more};
+
+pub(crate) static EXTERNAL_SESSIONS: opencode_kernel::Slot<ExternalSessions> = opencode_kernel::Slot::new();
+
+const MAX_ALL_PROJECT_DIRS: usize = 8;
+pub(crate) const SELECT_ATTACH_PROJECT: &str = "Select a project on the left before attaching by ID";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScopeData {
+    pub server: ServerKey,
+    pub selected_dir: Option<String>,
+    pub directories: Vec<String>,
+}
+
+pub(crate) type Scope = Arc<ScopeData>;
+
+impl ScopeData {
+    pub fn attach_needs_project(&self) -> bool {
+        self.selected_dir.is_none() && self.directories.len() > 1
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Row {
+    pub backend_id: String,
+    pub backend_name: String,
+    pub directory: String,
+    pub session: AcpExternalSession,
+}
+
+pub(crate) type ExternalEntry = Arc<Row>;
+
+impl Row {
+    pub fn display_directory(&self) -> &str {
+        let cwd = opencode_kit::path::trim(self.session.cwd.trim());
+        if cwd.is_empty() { &self.directory } else { cwd }
+    }
+
+    pub fn identity(&self) -> EntryKey<'_> {
+        (&self.backend_id, &self.directory, &self.session.session_id)
+    }
+
+    pub fn key(&self) -> String {
+        // Lengths keep arbitrary separators inside opaque IDs unambiguous, without scanning sibling rows.
+        format!(
+            "ext-row-{}:{}{}:{}{}",
+            self.backend_id.len(),
+            self.backend_id,
+            self.directory.len(),
+            self.directory,
+            self.session.session_id
+        )
+    }
+}
+
+pub(crate) type EntryKey<'a> = (&'a str, &'a str, &'a str);
+
+impl ReadyData {
+    pub fn filtered_entries(&self, query: &str, backend: Option<&str>) -> Vec<&ExternalEntry> {
+        let q = query.trim().to_lowercase();
+        let mut out: Vec<_> = self
+            .entries()
+            .filter(|e| backend.is_none_or(|b| e.backend_id == b) && (q.is_empty() || matches_external_query(e, &q)))
+            .collect();
+        out.sort_by(|a, b| {
+            b.session
+                .updated_ms
+                .cmp(&a.session.updated_ms)
+                .then_with(|| a.backend_name.cmp(&b.backend_name))
+                .then_with(|| a.session.session_id.cmp(&b.session.session_id))
+                .then_with(|| a.directory.cmp(&b.directory))
+        });
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Destination {
+    Attach,
+    Foreground,
+    Background,
+}
+
+pub(crate) struct OpenPending {
+    attempt: Attempt,
+    pub key: String,
+    destination: Destination,
+}
+
+#[derive(Default)]
+pub(crate) enum State {
+    #[default]
+    Disabled,
+    Loading {
+        scope: Scope,
+        listing: Arc<Attempt>,
+        previous: Option<Box<ReadyData>>,
+    },
+    Ready {
+        scope: Scope,
+        listing: Arc<Attempt>,
+        data: Box<ReadyData>,
+        load_more: Option<Attempt>,
+        open: Option<Box<OpenPending>>,
+    },
+    Unsupported {
+        scope: Scope,
+    },
+    Failed {
+        scope: Scope,
+        message: String,
+    },
+}
+
+enum Event<'a> {
+    LeftHome,
+    Invalidate(&'a ServerKey),
+    Sync(Scope),
+    Refresh(Scope),
+    LoadMore { scope: Scope, backend: Option<String> },
+    Open { scope: Scope, request: Result<Box<OpenRequest>, String> },
+    Resolved { scope: Scope, attempt: Attempt, result: Completion },
+}
+
+enum Completion {
+    Load(Result<AcpEndpoint<Box<ReadyData>>, String>),
+    More(Batch),
+    Open(Result<AcpOpenResult, String>),
+    Invalidated(Reset),
+}
+
+struct OpenRequest {
+    key: String,
+    backend: String,
+    directory: String,
+    id: String,
+    title: Option<String>,
+    account_context: Option<String>,
+    destination: Destination,
+}
+
+impl OpenRequest {
+    fn send(&self, server: &Server, attempt: Attempt, listing: Attempt) -> (Attempt, Completion) {
+        let result =
+            server.open_acp_session(&self.backend, &self.directory, &self.id, self.title.as_deref(), self.account_context.as_deref());
+        match result {
+            Ok(opened) => (attempt, Completion::Open(Ok(opened))),
+            Err(err) => match failure(err) {
+                Ok(message) => (attempt, Completion::Open(Err(message))),
+                // A refusal invalidates the whole listing, but never a newer refresh.
+                Err(reason) => (listing, Completion::Invalidated(reason)),
+            },
+        }
+    }
+}
+
+enum Effect {
+    Redraw,
+    ResetControls,
+    Load { scope: Scope, attempt: Attempt },
+    More { scope: Scope, attempt: Attempt, targets: Vec<Request> },
+    Open { scope: Scope, attempt: Attempt, listing: Attempt, request: Box<OpenRequest> },
+    Opened { session: Box<opencode_kit::model::SessionInfo>, destination: Destination },
+}
+
+impl State {
+    fn load(&mut self, seq: &mut Seq, scope: Scope, previous: Option<Box<ReadyData>>) -> Effect {
+        let attempt = seq.next();
+        *self = Self::Loading { scope: scope.clone(), listing: Arc::new(attempt), previous };
+        Effect::Load { scope, attempt }
+    }
+
+    // Only the state owns the listing. Jobs borrow its lifetime without keeping it alive
+    // across a refresh, account switch, server change or departure from Home.
+    fn listing(&self) -> Option<&Arc<Attempt>> {
+        match self {
+            Self::Loading { listing, .. } | Self::Ready { listing, .. } => Some(listing),
+            _ => None,
+        }
+    }
+
+    // A single account may cover several directories. Retire both attempts and all row
+    // handles before rediscovery; unlike Refresh, never render the previous account.
+    fn reset(&mut self, seq: &mut Seq, scope: Scope, reason: Reset) -> Effects<Effect> {
+        let mut effects = Effects::one(Effect::ResetControls);
+        match reason {
+            Reset::Restart => effects.push(self.load(seq, scope, None)),
+            Reset::Failed(message) => *self = Self::Failed { scope, message },
+        }
+        effects
+    }
+
+    fn scope(&self) -> Option<&Scope> {
+        match self {
+            Self::Disabled => None,
+            Self::Loading { scope, .. } | Self::Ready { scope, .. } | Self::Unsupported { scope } | Self::Failed { scope, .. } => {
+                Some(scope)
+            }
+        }
+    }
+
+    pub fn data(&self) -> Option<&ReadyData> {
+        match self {
+            Self::Ready { data, .. } => Some(data),
+            Self::Loading { previous, .. } => previous.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn opening(&self) -> Option<&OpenPending> {
+        match self {
+            Self::Ready { open, .. } => open.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn accepts(&self, scope: &Scope, attempt: Attempt, result: &Completion) -> bool {
+        self.scope() == Some(scope)
+            && match (self, result) {
+                (Self::Loading { listing, .. }, Completion::Load(_)) => **listing == attempt,
+                (Self::Ready { load_more: Some(want), .. }, Completion::More(_)) => *want == attempt,
+                (Self::Ready { open: Some(want), .. }, Completion::Open(_)) => want.attempt == attempt,
+                (Self::Ready { listing, .. }, Completion::Invalidated(_)) => **listing == attempt,
+                _ => false,
+            }
+    }
+
+    fn step(&mut self, seq: &mut Seq, event: Event<'_>) -> Effects<Effect> {
+        match event {
+            Event::LeftHome => {
+                *self = Self::Disabled;
+                Effects::one(Effect::ResetControls)
+            }
+            Event::Invalidate(server) => {
+                if self.scope().is_some_and(|scope| &scope.server == server) {
+                    return self.step(seq, Event::LeftHome);
+                }
+                Effects::none()
+            }
+            Event::Sync(scope) if self.scope() != Some(&scope) => self.reset(seq, scope, Reset::Restart),
+            Event::Refresh(scope)
+                if self.scope() == Some(&scope) && !matches!(self, Self::Loading { .. } | Self::Ready { open: Some(_), .. }) =>
+            {
+                let previous = match std::mem::take(self) {
+                    Self::Ready { data, .. } => Some(data),
+                    _ => None,
+                };
+                Effects::one(self.load(seq, scope, previous))
+            }
+            Event::LoadMore { scope, backend } => {
+                let Self::Ready { scope: current, data, load_more, .. } = self else { return Effects::none() };
+                if *current != scope || load_more.is_some() {
+                    return Effects::none();
+                }
+                let targets: Vec<_> = data.requests(backend.as_deref());
+                if targets.is_empty() {
+                    return Effects::none();
+                }
+                let attempt = seq.next();
+                *load_more = Some(attempt);
+                data.partial_error = None;
+                Effects::one(Effect::More { scope, attempt, targets })
+            }
+            Event::Open { scope, request } => {
+                let Self::Ready { scope: current, listing, data, open, .. } = self else { return Effects::none() };
+                if *current != scope || open.is_some() {
+                    return Effects::none();
+                }
+                let request = match request {
+                    Ok(request) => request,
+                    Err(message) => {
+                        data.set_open_error(message);
+                        return Effects::one(Effect::Redraw);
+                    }
+                };
+                let attempt = seq.next();
+                *open = Some(Box::new(OpenPending {
+                    attempt,
+                    key: request.key.clone(),
+                    destination: request.destination,
+                }));
+                data.open_error = None;
+                Effects::one(Effect::Open { scope, attempt, listing: **listing, request })
+            }
+            Event::Resolved { scope, attempt, result } if self.accepts(&scope, attempt, &result) => match result {
+                Completion::Load(result) => {
+                    let Self::Loading { listing, .. } = self else { unreachable!() };
+                    let listing = listing.clone();
+                    let controls = match (self.data(), &result) {
+                        (Some(old), Ok(AcpEndpoint::Supported(new))) if old.same_accounts(new) => Effect::Redraw,
+                        _ => Effect::ResetControls,
+                    };
+                    *self = match result {
+                        Ok(AcpEndpoint::Supported(data)) => Self::Ready { scope, listing, data, load_more: None, open: None },
+                        Ok(AcpEndpoint::Unsupported) => Self::Unsupported { scope },
+                        Err(message) => Self::Failed { scope, message },
+                    };
+                    Effects::one(controls)
+                }
+                Completion::More(result) => {
+                    let Self::Ready { data, load_more, .. } = self else { unreachable!() };
+                    *load_more = None;
+                    match data.merge(result) {
+                        Ok(()) => Effects::one(Effect::Redraw),
+                        Err(reason) => self.reset(seq, scope, reason),
+                    }
+                }
+                Completion::Open(result) => {
+                    let Self::Ready { data, open, .. } = self else { unreachable!() };
+                    let Some(pending) = open.take() else { return Effects::none() };
+                    match result {
+                        Ok(opened) => Effects::one(Effect::Opened { session: opened.session, destination: pending.destination }),
+                        Err(message) => {
+                            data.set_open_error(message);
+                            Effects::one(Effect::Redraw)
+                        }
+                    }
+                }
+                Completion::Invalidated(reason) => self.reset(seq, scope, reason),
+            },
+            _ => Effects::none(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ExternalSessions {
+    poll_stamp: std::cell::Cell<Option<[u64; 10]>>,
+    version: u64,
+    // The user's preference survives leaving Home; State::Disabled has no active scope or jobs.
+    pub enabled: bool,
+    state: State,
+    seq: Seq,
+    pub backend_filter: Option<String>,
+    pub attach_backend: Option<String>,
+    pub attach_input: TextEdit,
+}
+
+pub(crate) fn version(s: &App) -> u64 {
+    s.kernel.slots.get(&EXTERNAL_SESSIONS).version
+}
+
+pub(crate) fn view_scope(s: &App) -> Option<Scope> {
+    if !s.kernel.slots.get(&EXTERNAL_SESSIONS).enabled || !matches!(*s.source, Source::Live { .. }) {
+        return None;
+    }
+    current_scope(s)
+}
+
+impl ExternalSessions {
+    fn reset_controls(&mut self) {
+        self.poll_stamp.set(None);
+        self.backend_filter = None;
+        self.attach_backend = None;
+        // Discard edit history and composition too; undo must not restore an old account's ID.
+        self.attach_input = TextEdit::default();
+    }
+
+    pub(crate) fn attach_id(&self) -> Option<&str> {
+        let id = self.attach_input.text.as_str();
+        (!id.trim().is_empty()).then_some(id)
+    }
+
+    fn attach_request(&self, scope: &Scope, data: &ReadyData, backend: &str) -> Result<Box<OpenRequest>, String> {
+        if scope.attach_needs_project() {
+            return Err(SELECT_ATTACH_PROJECT.to_owned());
+        }
+        let id = self.attach_id().ok_or("Enter an external session ID.")?;
+        let directory = scope.directories.first().ok_or("Select a project before attaching an external session.")?;
+        Ok(Box::new(OpenRequest {
+            key: "home-external-attach-open".into(),
+            backend: backend.to_owned(),
+            directory: directory.clone(),
+            id: id.to_owned(),
+            title: None,
+            account_context: data.account_context(backend, directory).map(str::to_owned),
+            destination: Destination::Attach,
+        }))
+    }
+
+    pub(crate) fn state_for(&self, scope: &Scope) -> Option<&State> {
+        (self.state.scope() == Some(scope)).then_some(&self.state)
+    }
+
+    fn touch(&mut self) {
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub(crate) fn attach_edited(&mut self) {
+        if let State::Ready { data, .. } = &mut self.state {
+            data.open_error = None;
+        }
+        self.touch();
+    }
+}
+
+fn current_scope(s: &App) -> Option<Scope> {
+    let server = crate::projects::home::server(s);
+    if *s.route != Route::Home || s.project_navigation() || &server != crate::servers::runtime::active(s) {
+        return None;
+    }
+    let selected_dir = crate::projects::home::selection(s)
+        .directory
+        .map(|dir| opencode_kit::path::trim(dir.trim()).to_owned())
+        .filter(|dir| !dir.is_empty());
+    let directories = selected_dir.as_ref().map_or_else(|| target_directories(s, &server), |dir| vec![dir.clone()]);
+    Some(Arc::new(ScopeData { server, selected_dir, directories }))
+}
+
+fn target_directories(s: &App, server: &ServerKey) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut collect = |dirs: &mut Vec<String>, raw: &str| {
+        let dir = opencode_kit::path::trim(raw.trim());
+        if !dir.is_empty() && dirs.len() < MAX_ALL_PROJECT_DIRS && seen.insert(opencode_servers::home::same_directory_key(dir)) {
+            dirs.push(dir.to_owned());
+        }
+    };
+    for proj in s.used_projects() {
+        collect(&mut dirs, &proj.directory);
+    }
+    if dirs.is_empty() {
+        for proj in &s.projects {
+            collect(&mut dirs, &proj.directory);
+        }
+    }
+    if dirs.is_empty() {
+        for tab in s.tabs.iter().filter(|tab| &tab.server == server) {
+            collect(&mut dirs, &tab.directory);
+        }
+    }
+    if dirs.is_empty() {
+        collect(&mut dirs, &s.default_dir);
+    }
+    dirs.sort();
+    dirs
+}
+
+impl App {
+    pub(crate) fn poll_external_sessions(&mut self, tx: &mut Tx) -> bool {
+        let ext = self.kernel.slots.untracked(&EXTERNAL_SESSIONS);
+        if !ext.enabled {
+            return false;
+        }
+        if *self.route == Route::Home && self.settings_open() {
+            // Settings may temporarily check out its own server. Keep Home's pending attempt
+            // eligible for a background open, but never navigate over Settings on completion.
+            return false;
+        }
+        // Do not rebuild used_projects and normalized directory strings on an unchanged frame.
+        let stamp = [
+            Tracked::version(&self.route),
+            self.kernel.slots.version(&crate::projects::HOME_STATE),
+            Tracked::version(&self.projects),
+            Tracked::version(&self.project_state.used),
+            Tracked::version(&self.tabs),
+            Tracked::version(&self.default_dir),
+            self.checkout.version(),
+            crate::servers::runtime::version(),
+            Tracked::version(&self.source),
+            self.project_navigation() as u64,
+        ];
+        if ext.poll_stamp.replace(Some(stamp)) == Some(stamp) {
+            return false;
+        }
+        match view_scope(self) {
+            Some(scope) if ext.state.scope() != Some(&scope) => self.step_external(Event::Sync(scope), tx),
+            None if ext.state.scope().is_some() => self.step_external(Event::LeftHome, tx),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn invalidate_external_sessions(&mut self, server: &ServerKey) -> bool {
+        let ext = self.kernel.slots.untracked(&EXTERNAL_SESSIONS);
+        ext.state.scope().is_some_and(|scope| &scope.server == server)
+            && self.step_external(Event::Invalidate(server), &mut Tx::default())
+    }
+
+    pub(crate) fn toggle_external_sessions(&mut self, tx: &mut Tx) {
+        let ext = self.kernel.slots.get_mut(&EXTERNAL_SESSIONS);
+        ext.poll_stamp.set(None);
+        ext.enabled = !ext.enabled;
+        ext.touch();
+        if ext.enabled {
+            self.poll_external_sessions(tx);
+        } else {
+            self.step_external(Event::LeftHome, tx);
+        }
+        tx.instant();
+    }
+
+    fn external_state_for_press(&self, scope: &Scope) -> Option<&State> {
+        if self.settings_open() || view_scope(self).as_ref() != Some(scope) {
+            return None;
+        }
+        self.kernel.slots.get(&EXTERNAL_SESSIONS).state_for(scope)
+    }
+
+    pub(crate) fn set_external_backend_filter(&mut self, scope: &Scope, backend: Option<String>, tx: &mut Tx) {
+        if self
+            .external_state_for_press(scope)
+            .and_then(State::data)
+            .is_some_and(|data| backend.as_ref().is_none_or(|id| data.backends.iter().any(|b| &b.id == id)))
+        {
+            let ext = self.kernel.slots.get_mut(&EXTERNAL_SESSIONS);
+            ext.backend_filter = backend;
+            ext.touch();
+            tx.instant();
+        }
+    }
+
+    pub(crate) fn toggle_external_attach(&mut self, scope: &Scope, tx: &mut Tx) {
+        let Some(State::Ready { data, open: None, .. }) = self.external_state_for_press(scope) else { return };
+        let Some(backend) = data.unlistable_backends.first().or_else(|| data.backends.first()).map(|b| b.id.clone()) else { return };
+        let ext = self.kernel.slots.get_mut(&EXTERNAL_SESSIONS);
+        ext.attach_input = TextEdit::default();
+        ext.attach_backend = ext.attach_backend.is_none().then_some(backend);
+        ext.attach_edited();
+        if ext.attach_backend.is_some() {
+            tx.focus("home-external-attach-input", false);
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn set_external_attach_backend(&mut self, scope: &Scope, backend: String, tx: &mut Tx) {
+        if let Some(State::Ready { data, open: None, .. }) = self.external_state_for_press(scope)
+            && data.backends.iter().any(|b| b.id == backend)
+        {
+            let ext = self.kernel.slots.get_mut(&EXTERNAL_SESSIONS);
+            if ext.attach_backend.as_ref() != Some(&backend) {
+                ext.attach_input = TextEdit::default();
+            }
+            ext.attach_backend = Some(backend);
+            ext.attach_edited();
+            tx.instant();
+        }
+    }
+
+    pub(crate) fn reload_external_sessions(&mut self, scope: &Scope, tx: &mut Tx) {
+        if self.external_state_for_press(scope).is_some() {
+            self.step_external(Event::Refresh(scope.clone()), tx);
+        }
+    }
+
+    pub(crate) fn load_more_external_sessions(&mut self, scope: &Scope, tx: &mut Tx) {
+        if self.external_state_for_press(scope).is_some() {
+            let backend = self.kernel.slots.get(&EXTERNAL_SESSIONS).backend_filter.clone();
+            self.step_external(Event::LoadMore { scope: scope.clone(), backend }, tx);
+        }
+    }
+
+    pub(crate) fn submit_external_attach(&mut self, scope: &Scope, tx: &mut Tx) {
+        if !self.can_write() {
+            return;
+        }
+        let Some(State::Ready { data, open: None, .. }) = self.external_state_for_press(scope) else { return };
+        let ext = self.kernel.slots.get(&EXTERNAL_SESSIONS);
+        let Some(backend) = ext.attach_backend.as_deref() else { return };
+        let request = ext.attach_request(scope, data, backend);
+        self.step_external(Event::Open { scope: scope.clone(), request }, tx);
+    }
+
+    pub(crate) fn open_external_entry(&mut self, scope: &Scope, entry: &ExternalEntry, background: bool, tx: &mut Tx) {
+        if !self.can_write() {
+            return;
+        }
+        let Some(State::Ready { data, open: None, .. }) = self.external_state_for_press(scope) else { return };
+        // A row from a prior refresh cannot submit if it disappeared from the active list.
+        let Some(entry) = data.entries().find(|e| Arc::ptr_eq(e, entry)) else { return };
+        let request = OpenRequest {
+            key: entry.key(),
+            backend: entry.backend_id.clone(),
+            directory: entry.directory.clone(),
+            id: entry.session.session_id.clone(),
+            title: entry.session.title.clone(),
+            account_context: data.account_context(&entry.backend_id, &entry.directory).map(str::to_owned),
+            destination: if background { Destination::Background } else { Destination::Foreground },
+        };
+        self.step_external(Event::Open { scope: scope.clone(), request: Ok(Box::new(request)) }, tx);
+    }
+
+    fn resolve_external(&mut self, scope: Scope, attempt: Attempt, result: Completion, tx: &mut Tx) {
+        // Read-only check first: even obtaining the mutable tracked slot would stamp a stale reply.
+        if view_scope(self).as_ref() == Some(&scope)
+            && self.kernel.slots.untracked(&EXTERNAL_SESSIONS).state.accepts(&scope, attempt, &result)
+        {
+            self.step_external(Event::Resolved { scope, attempt, result }, tx);
+        }
+    }
+
+    fn external_job(
+        &self,
+        scope: Scope,
+        work: impl FnOnce(&Server, &Scope, &Weak<Attempt>) -> (Attempt, Completion) + Send + 'static,
+    ) {
+        let Some(listing) = self.kernel.slots.untracked(&EXTERNAL_SESSIONS).state.listing() else { return };
+        let live = Arc::downgrade(listing);
+        self.job(move |server| {
+            if live.strong_count() == 0 {
+                return Box::new(|_, _| {});
+            }
+            let (attempt, result) = work(server, &scope, &live);
+            if live.strong_count() == 0 {
+                return Box::new(|_, _| {});
+            }
+            Box::new(move |s, tx| s.resolve_external(scope, attempt, result, tx))
+        });
+    }
+
+    fn step_external(&mut self, event: Event<'_>, tx: &mut Tx) -> bool {
+        let ext = self.kernel.slots.get_mut(&EXTERNAL_SESSIONS);
+        let effects = ext.state.step(&mut ext.seq, event);
+        let mut changed = false;
+        for effect in effects {
+            changed = true;
+            match effect {
+                Effect::Redraw => {}
+                Effect::ResetControls => self.kernel.slots.get_mut(&EXTERNAL_SESSIONS).reset_controls(),
+                Effect::Load { scope, attempt } => self.external_job(scope, move |server, scope, live| {
+                    (attempt, Completion::Load(fetch(server, &scope.directories, live)))
+                }),
+                Effect::More { scope, attempt, targets } => {
+                    self.external_job(scope, move |server, _, live| (attempt, Completion::More(fetch_more(server, targets, live))))
+                }
+                Effect::Open { scope, attempt, listing, request } => {
+                    self.external_job(scope, move |server, _, _| request.send(server, attempt, listing));
+                }
+                Effect::Opened { session, destination } => {
+                    // The job and accepted scope belong to the checked-out server. Its SSE create
+                    // may already have landed; replace in place before either tab path reads it.
+                    let id = session.id.clone();
+                    if let Some(existing) = self.sessions.iter_mut().find(|row| row.id == id) {
+                        if existing.updated <= session.updated {
+                            *existing = *session;
+                        }
+                    } else {
+                        self.sessions.insert(0, *session);
+                    }
+                    if matches!(destination, Destination::Attach) {
+                        self.kernel.slots.get_mut(&EXTERNAL_SESSIONS).attach_input.clear();
+                    }
+                    if matches!(destination, Destination::Background) {
+                        self.open_in_background(&id);
+                    } else if *self.route == Route::Home && !self.settings_open() {
+                        self.clear_home_search(false, tx);
+                        self.open(&id, tx);
+                    }
+                }
+            }
+        }
+        if changed {
+            self.kernel.slots.get_mut(&EXTERNAL_SESSIONS).touch();
+            tx.instant();
+        }
+        changed
+    }
+}
+
+// A sweep may run before the next DERIVE_SEARCH poll. Never evict visible rows.
+pub(crate) fn sweep(s: &mut App) {
+    if *Tracked::untracked(&s.route) != Route::Home
+        && s.kernel.slots.try_untracked(&EXTERNAL_SESSIONS).is_some_and(|ext| ext.state.scope().is_some())
+    {
+        s.step_external(Event::LeftHome, &mut Tx::default());
+    }
+}
+
+#[cfg(feature = "perf-monitor")]
+pub(crate) fn estimated_bytes(s: &App) -> usize {
+    s.kernel.slots.try_untracked(&EXTERNAL_SESSIONS).map_or(0, ExternalSessions::retained_bytes)
+}
+
+fn short_prefix(id: &str, max: usize) -> String {
+    id.chars().take(max).collect()
+}
+
+pub(crate) fn short_tail(id: &str, max: usize) -> String {
+    match id.char_indices().rev().nth(max) {
+        Some((i, c)) => format!("…{}", &id[i + c.len_utf8()..]),
+        None => id.to_owned(),
+    }
+}
+
+fn base_title(session: &AcpExternalSession) -> String {
+    match session.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => t.to_owned(),
+        None => format!("Session {}", short_prefix(&session.session_id, 8)),
+    }
+}
+
+pub(crate) fn disambiguated_titles<'a>(entries: &[&'a ExternalEntry]) -> HashMap<EntryKey<'a>, String> {
+    let mut groups = HashMap::<String, Vec<&ExternalEntry>>::new();
+    for &entry in entries {
+        groups.entry(base_title(&entry.session)).or_default().push(entry);
+    }
+    let mut labels = HashMap::with_capacity(entries.len());
+    for (title, matches) in groups {
+        if let [entry] = matches.as_slice() {
+            labels.insert(entry.identity(), title);
+            continue;
+        }
+        let mut sorted = matches;
+        sorted.sort_unstable_by_key(|entry| entry.session.session_id.as_str());
+        // Only sorted neighbours can share a longer prefix. Equal IDs use the request directory.
+        for (i, entry) in sorted.iter().enumerate() {
+            let id = &entry.session.session_id;
+            let mut len = 8;
+            let mut duplicate = false;
+            for other in [i.checked_sub(1), Some(i + 1)].into_iter().flatten().filter_map(|j| sorted.get(j)) {
+                let other_id = &other.session.session_id;
+                if other_id == id {
+                    duplicate = true;
+                } else {
+                    let common = id.chars().zip(other_id.chars()).take_while(|(a, b)| a == b).count();
+                    len = len.max(4 * (common / 4 + 1));
+                }
+            }
+            let prefix = short_prefix(id, len);
+            let label = if duplicate { format!("{title} ({prefix} · {})", entry.directory) } else { format!("{title} ({prefix})") };
+            labels.insert(entry.identity(), label);
+        }
+    }
+    labels
+}
+
+fn matches_external_query(entry: &ExternalEntry, query: &str) -> bool {
+    let session = &entry.session;
+    session.title.as_deref().is_some_and(|title| title.to_lowercase().contains(query))
+        || session.session_id.to_lowercase().contains(query)
+        || entry.backend_name.to_lowercase().contains(query)
+        || entry.backend_id.to_lowercase().contains(query)
+        || opencode_kit::path::basename(entry.display_directory()).to_lowercase().contains(query)
+}
