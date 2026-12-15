@@ -65,11 +65,11 @@ impl App {
         }
         if matches!(ty, "credential.updated" | "credential.switched" | "integration.updated") {
             // `packages/client/src/solid/data.ts:1489-1520, 1572-1588`
-            if ty == "credential.switched" && self.invalidate_external_sessions(&server) {
-                // Unlike the debounced catalogs, account-bound rows must disappear now.
-                // Home starts a fresh attempt; Settings defers it until Home is active.
-                self.poll_external_sessions(tx.as_deref_mut().unwrap_or(&mut Tx::default()));
-                changed = true;
+            if ty == "credential.switched" {
+                let provider = ["integrationID", "providerID"]
+                    .into_iter()
+                    .find_map(|key| data[key].as_str().filter(|id| !id.is_empty()));
+                changed |= self.refresh_external_sessions_on_event(&server, provider, tx.as_deref_mut().unwrap_or(&mut Tx::default()));
             }
             if crate::connect::on_credential_or_integration_updated(
                 self,

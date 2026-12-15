@@ -490,6 +490,25 @@ impl App {
             && self.step_external(Event::Invalidate(server), &mut Tx::default())
     }
 
+    pub(crate) fn refresh_external_sessions_on_event(&mut self, server: &ServerKey, provider: Option<&str>, tx: &mut Tx) -> bool {
+        let state = &self.kernel.slots.untracked(&EXTERNAL_SESSIONS).state;
+        if let Some(id) = provider {
+            // Any in-flight discovery or refresh may discover a newly enabled provider,
+            // so treat every Loading state as potentially affected before filtering Ready catalogs.
+            let affected = matches!(state, State::Loading { .. })
+                || state.data().is_some_and(|data| data.backends.iter().any(|backend| backend.provider_id == id));
+            if !affected {
+                return false;
+            }
+        }
+        if !self.invalidate_external_sessions(server) {
+            return false;
+        }
+        // Hide old account rows immediately. Settings defers discovery until Home is active.
+        self.poll_external_sessions(tx);
+        true
+    }
+
     pub(crate) fn toggle_external_sessions(&mut self, tx: &mut Tx) {
         let ext = self.kernel.slots.get_mut(&EXTERNAL_SESSIONS);
         ext.poll_stamp.set(None);

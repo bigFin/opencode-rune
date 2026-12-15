@@ -177,6 +177,8 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         Incoming::Reconnected => {
             tx.animated();
             let active_server = crate::servers::runtime::active(s).clone();
+            // Even a brief disconnect can hide a credential switch.
+            s.refresh_external_sessions_on_event(&active_server, None, tx);
             // Match official `case "server.connected"` (`packages/client/src/solid/data.ts:706-745`):
             // keep brief transient reconnects lean via `ensure_active` (retrying only missing/failed
             // catalogs including Integrations), while running a full `refresh` after prolonged

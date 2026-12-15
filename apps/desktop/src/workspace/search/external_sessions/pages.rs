@@ -247,7 +247,7 @@ impl ReadyData {
         for (index, result) in batch? {
             match result {
                 Reply::Page(page) => self.append(index, page),
-                // A transient page failure owns neither the cursor nor a concurrent open.
+                // A target-local failure owns neither the cursor nor a concurrent open.
                 Reply::Failed(error) => self.record_partial_error(error),
             }
         }
@@ -412,6 +412,11 @@ pub(super) fn fetch_more(server: &Server, requests: Vec<Request>, live: &Weak<At
         .map(|request| {
             let target = request.target;
             let result = match server.list_acp_sessions(&target.backend, &target.directory, Some(&request.cursor)) {
+                // A directory can disable ACP independently. Even a lone remaining
+                // cursor says nothing about other listings or a pending open.
+                Err(err) if err.status() == Some(403) => {
+                    Reply::Failed(format!("{} ({}): {}", target.backend, target.directory, explanation(err)))
+                }
                 Err(err) => Reply::Failed(failure(err)?),
                 // Compare the exact token from this target's request, including None vs Some("").
                 // Never accept the changed account's cursor page, even if the IDs overlap.
