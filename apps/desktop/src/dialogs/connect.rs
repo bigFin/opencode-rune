@@ -15,6 +15,7 @@ pub(crate) static CONNECT: Slot<Connect> = Slot::new();
 static CATALOGS: Slot<Catalogs> = Slot::new();
 
 /// Approximate heap bytes cached in this window's Connect `Catalogs` slot (untracked).
+#[cfg(feature = "perf-monitor")]
 pub(crate) fn catalogs_estimated_bytes(app: &App) -> usize {
     app.kernel.slots.try_untracked(&CATALOGS).map_or(0, Catalogs::estimated_bytes)
 }
@@ -31,11 +32,7 @@ fn pick_model(s: &mut App, scope: String, key: &str, provider: String, id: Strin
 /// Resolves the start directory for a new session on the currently checked-out server before
 /// `close_settings()` returns to the window's underlying route (preserving remote-server context).
 fn connected_start_dir(s: &App) -> Option<String> {
-    let here = s
-        .home_selected()
-        .or_else(|| s.last_used_project())
-        .or_else(|| s.projects.first())
-        .map(|p| p.directory.clone());
+    let here = s.home_selected().or_else(|| s.last_used_project()).or_else(|| s.projects.first()).map(|p| p.directory.clone());
     crate::start_location::resolve(s, here)
         .filter(|d| !d.is_empty())
         .or_else(|| crate::start_location::server_directory(s).filter(|d| !d.is_empty()).map(str::to_owned))
@@ -101,7 +98,9 @@ impl ConnectHost for App {
         }
     }
 
-    fn server_key(&self) -> opencode_kit::servers::ServerKey { crate::servers::runtime::active(self).clone() }
+    fn server_key(&self) -> opencode_kit::servers::ServerKey {
+        crate::servers::runtime::active(self).clone()
+    }
 
     fn active_directory(&self) -> String {
         match &*self.route {
@@ -112,7 +111,9 @@ impl ConnectHost for App {
 
     fn agent_directory_ref(&self) -> Option<std::borrow::Cow<'_, str>> {
         use std::borrow::Cow;
-        if self.settings_open() { return None; }
+        if self.settings_open() {
+            return None;
+        }
         let active = crate::servers::runtime::active(self);
         match &*self.route {
             crate::Route::Session { id, server } if server == active => self
@@ -120,8 +121,11 @@ impl ConnectHost for App {
                 .map(|s| s.directory.as_str())
                 .filter(|d| !d.is_empty())
                 .or_else(|| {
-                    self.tabs.iter().find(|t| !t.is_draft() && t.id == *id && t.server == *server)
-                        .map(|t| t.directory.as_str()).filter(|d| !d.is_empty())
+                    self.tabs
+                        .iter()
+                        .find(|t| !t.is_draft() && t.id == *id && t.server == *server)
+                        .map(|t| t.directory.as_str())
+                        .filter(|d| !d.is_empty())
                 })
                 .map(Cow::Borrowed),
             crate::Route::Draft(id) => match self.tabs.iter().find(|t| t.id == *id) {
@@ -141,8 +145,12 @@ impl ConnectHost for App {
         self.agent_directory_ref().map(std::borrow::Cow::into_owned)
     }
 
-    fn server_connected(&self) -> bool { matches!(*self.source, crate::Source::Live { requests: Some(_), .. }) }
-    fn picker_scope(&self) -> String { crate::pickers::PickerHost::picker_scope(self) }
+    fn server_connected(&self) -> bool {
+        matches!(*self.source, crate::Source::Live { requests: Some(_), .. })
+    }
+    fn picker_scope(&self) -> String {
+        crate::pickers::PickerHost::picker_scope(self)
+    }
 
     fn auth_host(&self) -> AuthHost {
         use opencode_kit::servers::loopback_origin;
@@ -158,8 +166,12 @@ impl ConnectHost for App {
         }
     }
 
-    fn chatgpt_welcome_seen(&self) -> bool { self.settings.chatgpt_welcome_seen }
-    fn mark_chatgpt_welcome_seen(&mut self) { self.change_settings(|x| x.chatgpt_welcome_seen = true); }
+    fn chatgpt_welcome_seen(&self) -> bool {
+        self.settings.chatgpt_welcome_seen
+    }
+    fn mark_chatgpt_welcome_seen(&mut self) {
+        self.change_settings(|x| x.chatgpt_welcome_seen = true);
+    }
 
     fn chatgpt_usage_limit_seen_at(&self) -> Option<i64> {
         crate::storage::json("opencode.global.dat", "chatgpt-usage-limit").and_then(|v| v["lastSeenAt"].as_i64())
@@ -181,13 +193,19 @@ impl ConnectHost for App {
         pick_model(self, scope, &format!("{provider}:{id}"), provider.to_owned(), id.to_owned(), String::new());
     }
 
-    fn load_providers(&mut self, list: &Value) { self.composer_ext.pickers.load_providers(list); }
+    fn load_providers(&mut self, list: &Value) {
+        self.composer_ext.pickers.load_providers(list);
+    }
     fn load_config(&mut self, list: &Value) {
         self.composer_ext.pickers.load_config(list);
         crate::plugin_host::services::app_meta::update_from_config(list);
     }
-    fn load_models(&mut self, list: &Value) { self.composer_ext.pickers.load_models(list); }
-    fn load_agents(&mut self, list: &Value) { self.composer_ext.pickers.load_agents(list); }
+    fn load_models(&mut self, list: &Value) {
+        self.composer_ext.pickers.load_models(list);
+    }
+    fn load_agents(&mut self, list: &Value) {
+        self.composer_ext.pickers.load_agents(list);
+    }
 
     fn try_apply_cached_picker_list(&mut self, list: PickerList, content_id: u64) -> bool {
         match list {
@@ -212,8 +230,12 @@ impl ConnectHost for App {
         }
     }
 
-    fn finish_picker_batch(&mut self) { self.composer_ext.pickers.sync_model_groups(); }
-    fn reveal_models(&mut self, keys: &[String]) { self.composer_ext.pickers.prefs.set_visibility(keys.iter().map(String::as_str), true); }
+    fn finish_picker_batch(&mut self) {
+        self.composer_ext.pickers.sync_model_groups();
+    }
+    fn reveal_models(&mut self, keys: &[String]) {
+        self.composer_ext.pickers.prefs.set_visibility(keys.iter().map(String::as_str), true);
+    }
 
     fn apply_connected_model(&mut self, key: &str, variant: Option<&str>, scope: Option<&str>, tx: &mut Tx) {
         let Some(m) = self.composer_ext.pickers.catalog.models.iter().find(|m| m.key.as_ref() == key).cloned() else { return };
@@ -250,10 +272,14 @@ impl ConnectHost for App {
     }
 
     fn auto_focus_composer(&mut self, tx: &mut Tx) {
-        if crate::auto_focus_composer(tx) { self.composer.focused = self.has_composer() && !self.settings_open(); }
+        if crate::auto_focus_composer(tx) {
+            self.composer.focused = self.has_composer() && !self.settings_open();
+        }
     }
 
-    fn open_external(&mut self, url: &str, tx: &mut Tx) -> bool { crate::open_in::open_external(tx, url) }
+    fn open_external(&mut self, url: &str, tx: &mut Tx) -> bool {
+        crate::open_in::open_external(tx, url)
+    }
 
     fn spawn_job(&mut self, job: ConnectJob) {
         match job {
@@ -261,9 +287,9 @@ impl ConnectHost for App {
                 let reply = execute_request(srv, request);
                 Box::new(move |s: &mut App, tx: &mut Tx| apply_reply(s, reply, tx)) as Apply
             }),
-            ConnectJob::Timer { delay, reply } => self.job_after(delay, move |_| {
-                Box::new(move |s: &mut App, tx: &mut Tx| apply_reply(s, reply, tx)) as Apply
-            }),
+            ConnectJob::Timer { delay, reply } => {
+                self.job_after(delay, move |_| Box::new(move |s: &mut App, tx: &mut Tx| apply_reply(s, reply, tx)) as Apply)
+            }
             ConnectJob::Defer { reply } => self.later(Box::new(move |s: &mut App, tx: &mut Tx| apply_reply(s, reply, tx)) as Apply),
         }
     }
@@ -272,15 +298,25 @@ impl ConnectHost for App {
 impl App {
     /// Opens the dialog on its list, or on `provider`'s sign-in. From Settings it signs in at the
     /// server's default location; from the composer, in the composer's folder.
-    pub fn open_connect(&mut self, provider: Option<&str>, from_settings: bool, tx: &mut Tx) { open(self, provider, from_settings, tx); }
+    pub fn open_connect(&mut self, provider: Option<&str>, from_settings: bool, tx: &mut Tx) {
+        open(self, provider, from_settings, tx);
+    }
     /// Opens `provider` at its accounts step when it has accounts (`DialogConnectProvider` `accounts: true`, `opencode#66848`).
-    pub fn open_connect_accounts(&mut self, provider: &str, from_settings: bool, tx: &mut Tx) { open_accounts(self, provider, from_settings, tx); }
+    pub fn open_connect_accounts(&mut self, provider: &str, from_settings: bool, tx: &mut Tx) {
+        open_accounts(self, provider, from_settings, tx);
+    }
     /// Switches a provider's active credential from outside the Connect dialog (`opencode#66848`).
-    pub fn activate_provider_account(&mut self, provider_name: &str, account_id: &str, account_label: &str) { activate_account(self, provider_name, account_id, account_label); }
+    pub fn activate_provider_account(&mut self, provider_name: &str, account_id: &str, account_label: &str) {
+        activate_account(self, provider_name, account_id, account_label);
+    }
     /// The integrations at `dir` (the server's default when none), once read.
-    pub(crate) fn integrations(&self, dir: Option<&str>) -> Option<&[std::sync::Arc<Integration>]> { integrations(self, dir) }
+    pub(crate) fn integrations(&self, dir: Option<&str>) -> Option<&[std::sync::Arc<Integration>]> {
+        integrations(self, dir)
+    }
     /// The providers the server runs at `dir`, once read.
-    pub(crate) fn provider_infos(&self, dir: Option<&str>) -> Option<&[ProviderInfo]> { provider_infos(self, dir) }
+    pub(crate) fn provider_infos(&self, dir: Option<&str>) -> Option<&[ProviderInfo]> {
+        provider_infos(self, dir)
+    }
 
     /// Cell identity and version of the provider/integration catalog slot (registers a tracked read).
     pub(crate) fn catalogs_stamp(&self) -> (u64, u64) {
@@ -290,9 +326,13 @@ impl App {
 
     /// Puts a scene's integrations and providers in the server's default slot, as a sync would.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn seed_catalogs(&mut self, integrations: Vec<Integration>, providers: Vec<ProviderInfo>) { seed_catalogs(self, integrations, providers); }
+    pub(crate) fn seed_catalogs(&mut self, integrations: Vec<Integration>, providers: Vec<ProviderInfo>) {
+        seed_catalogs(self, integrations, providers);
+    }
     /// Reads `dir`'s integrations, providers, and model list again.
-    pub(crate) fn sync_catalogs(&mut self, dir: Option<String>) { sync_catalogs(self, dir); }
+    pub(crate) fn sync_catalogs(&mut self, dir: Option<String>) {
+        sync_catalogs(self, dir);
+    }
 
     /// Drops server-scoped caches (catalogs, slash commands, mentions, terminal shell, flags)
     /// when `key`'s connection is removed or replaced in `servers::runtime::refit`.
@@ -302,7 +342,10 @@ impl App {
         self.kernel.slots.get_mut(&crate::mentions::MENTIONS).forget_server(key);
         self.forget_server_queues(key);
         self.invalidate_external_sessions(key);
-        if !old_base.is_empty() { crate::terminal::invalidate_terminal_shell(self, Some(old_base)); }
+        crate::session::external_history::invalidate(self, key);
+        if !old_base.is_empty() {
+            crate::terminal::invalidate_terminal_shell(self, Some(old_base));
+        }
         crate::session::meta::flags::connection_replaced(self, key);
         #[cfg(not(target_arch = "wasm32"))]
         crate::surfaces::browser::rpc::on_server_replaced(self, key, old_base);
@@ -313,7 +356,9 @@ impl App {
 /// `#64926`): opens the personal dialog for `provider.chatgpt-limit` (including older servers) and
 /// the Business workspace-admin variant for `provider.chatgpt-workspace-limit`.
 pub(crate) fn on_step_failed(s: &mut App, data: &Value) -> bool {
-    if s.settings_open() || !s.kernel.overlays.is_empty() { return false; }
+    if s.settings_open() || !s.kernel.overlays.is_empty() {
+        return false;
+    }
     let workspace = match data["error"]["type"].as_str() {
         Some("provider.chatgpt-limit") => false,
         Some("provider.chatgpt-workspace-limit") => true,
@@ -326,7 +371,9 @@ pub(crate) fn on_step_failed(s: &mut App, data: &Value) -> bool {
 pub struct ConnectFeature;
 
 impl Feature<App> for ConnectFeature {
-    fn id(&self) -> &'static str { "feature.connect" }
+    fn id(&self) -> &'static str {
+        "feature.connect"
+    }
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         macro_rules! dialog_overlay {
@@ -353,8 +400,7 @@ impl Feature<App> for ConnectFeature {
             .when(App::has_composer),
         );
         builder.register_overlay(
-            dialog_overlay!(OVERLAY_ID, crate::message_nav::JUMP_OVERLAY_ID, view::layer, close)
-                .with_key(|s, ev, tx| key(s, ev, tx)),
+            dialog_overlay!(OVERLAY_ID, crate::message_nav::JUMP_OVERLAY_ID, view::layer, close).with_key(|s, ev, tx| key(s, ev, tx)),
         );
         builder.register_overlay(dialog_overlay!(WELCOME_OVERLAY_ID, OVERLAY_ID, welcome::layer, welcome::close));
         builder.register_overlay(dialog_overlay!(USAGE_LIMIT_OVERLAY_ID, WELCOME_OVERLAY_ID, usage_limit::layer, usage_limit::close));
@@ -378,10 +424,18 @@ mod scenes {
     use super::machine::{Catalog, Paste, Retry, Sel, Signin, State};
     use crate::App;
 
-    fn oauth(id: &str, label: &str) -> Method { Method { kind: MethodKind::Oauth, id: Some(id.into()), label: Some(label.into()), form: vec![] } }
-    fn api_key_method() -> Method { Method { id: Some("api".into()), kind: MethodKind::Key, label: Some("API key".into()), form: vec![] } }
-    fn sel(method: Method) -> Sel { Sel { attempt: 2, catalog: Rc::new(Catalog { integration: None, methods: vec![method] }), method: 0, answer: None } }
-    fn connect(state: State) -> Step { Step::Connect { back: ReturnTo::Picker, copied: None, connect: state } }
+    fn oauth(id: &str, label: &str) -> Method {
+        Method { kind: MethodKind::Oauth, id: Some(id.into()), label: Some(label.into()), form: vec![] }
+    }
+    fn api_key_method() -> Method {
+        Method { id: Some("api".into()), kind: MethodKind::Key, label: Some("API key".into()), form: vec![] }
+    }
+    fn sel(method: Method) -> Sel {
+        Sel { attempt: 2, catalog: Rc::new(Catalog { integration: None, methods: vec![method] }), method: 0, answer: None }
+    }
+    fn connect(state: State) -> Step {
+        Step::Connect { back: ReturnTo::Picker, copied: None, connect: state }
+    }
 
     fn console_catalog() -> (Method, Method, Rc<Catalog>) {
         let (device, key) = (oauth("device", "Sign in with OpenCode"), api_key_method());
@@ -403,10 +457,7 @@ mod scenes {
     }
 
     fn scene_model(provider: &str, group: &str, id: &str, name: &str, free: bool, latest: bool) -> crate::pickers::Model {
-        crate::pickers::Model::new(provider, id, group, name)
-            .with_free(free)
-            .with_latest(latest)
-            .with_tools(true)
+        crate::pickers::Model::new(provider, id, group, name).with_free(free).with_latest(latest).with_tools(true)
     }
 
     fn preview_usage_limit(s: &mut App, workspace: bool, status: super::CopyStatus) {
@@ -418,7 +469,9 @@ mod scenes {
     fn long_models(s: &mut App) {
         s.composer_ext.pickers.catalog.mutate_models(|models| {
             models.retain(|m| m.provider() != "drive");
-            models.extend((1..=25).map(|i| scene_model("drive", "Drive", &format!("model-{i}"), &format!("Drive Model {i}"), false, false)));
+            models.extend(
+                (1..=25).map(|i| scene_model("drive", "Drive", &format!("model-{i}"), &format!("Drive Model {i}"), false, false)),
+            );
         });
         super::preview_step(s, "drive", Step::Models);
     }
@@ -461,9 +514,19 @@ mod scenes {
     fn anthropic_and_claude(s: &mut App) {
         use opencode_feature_connect::seed_catalogs;
         use opencode_kit::integration::Integration;
-        let claude = Method { kind: MethodKind::External, id: Some("claude-login".into()), label: Some("Claude Agent".into()), form: vec![] };
-        let integration = |id: &str, name: &str, method| Integration { id: id.into(), name: name.into(), methods: vec![method], ..Default::default() };
-        seed_catalogs(s, vec![integration("anthropic", "Anthropic", api_key_method()), integration("claude-agent", "Claude Agent", claude)], vec![]);
+        let claude =
+            Method { kind: MethodKind::External, id: Some("claude-login".into()), label: Some("Claude Agent".into()), form: vec![] };
+        let integration = |id: &str, name: &str, method| Integration {
+            id: id.into(),
+            name: name.into(),
+            methods: vec![method],
+            ..Default::default()
+        };
+        seed_catalogs(
+            s,
+            vec![integration("anthropic", "Anthropic", api_key_method()), integration("claude-agent", "Claude Agent", claude)],
+            vec![],
+        );
     }
 
     rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [

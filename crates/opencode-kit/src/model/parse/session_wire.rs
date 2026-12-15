@@ -13,9 +13,8 @@ use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use super::lenient::{Atom, KeyStr, drain_seq, lenient_arms, map_visitor, seq_visitor};
 use crate::model::intern::intern_model_parts_opt;
 use crate::model::{
-    BrowserGrant, InternedDir, ModelRef, OptInternedStr, OptParentId, OptTimestamp, SessionCold,
-    SessionInfo, SessionOutcome, SharedStr, intern_agent_opt, intern_directory, intern_parent_opt,
-    intern_project,
+    BrowserGrant, InternedDir, ModelRef, OptInternedStr, OptParentId, OptTimestamp, SessionCold, SessionInfo, SessionOutcome,
+    SharedStr, intern_agent_opt, intern_directory, intern_parent_opt, intern_project,
 };
 
 #[inline]
@@ -39,18 +38,21 @@ fn atom_f64_or_zero(a: &Atom<'_>) -> f64 {
 }
 
 #[derive(Default)]
-struct WireLocation(InternedDir);
+struct WireLocation {
+    directory: InternedDir,
+    workspace_id: Option<String>,
+}
 
-map_visitor!('de, WireLocation, WireLocation(InternedDir::EMPTY), |map| {
-    let mut dir = InternedDir::EMPTY;
+map_visitor!('de, WireLocation, WireLocation::default(), |map| {
+    let mut location = WireLocation::default();
     while let Some(k) = map.next_key::<KeyStr<'de>>()? {
-        if &*k == "directory" {
-            dir = map.next_value::<Atom<'de>>()?.as_str().map_or(InternedDir::EMPTY, intern_directory);
-        } else {
-            map.next_value::<IgnoredAny>()?;
+        match &*k {
+            "directory" => location.directory = map.next_value::<Atom<'de>>()?.as_str().map_or(InternedDir::EMPTY, intern_directory),
+            "workspaceID" => location.workspace_id = map.next_value::<Atom<'de>>()?.into_string(),
+            _ => { map.next_value::<IgnoredAny>()?; }
         }
     }
-    Ok(WireLocation(dir))
+    Ok(location)
 });
 
 #[derive(Default)]
@@ -184,7 +186,7 @@ struct SessionFields {
     parent: OptParentId,
     project: OptInternedStr,
     title: Box<str>,
-    directory: InternedDir,
+    location: WireLocation,
     time: WireTime,
     model: Option<Arc<ModelRef>>,
     cost: f64,
@@ -202,7 +204,7 @@ impl Default for SessionFields {
             parent: OptParentId::NONE,
             project: OptInternedStr::EMPTY,
             title: Box::default(),
-            directory: InternedDir::EMPTY,
+            location: WireLocation::default(),
             time: WireTime::default(),
             model: None,
             cost: 0.0,
@@ -219,25 +221,19 @@ impl SessionFields {
     fn read_field<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
         match key {
             "id" => {
-                self.id = map
-                    .next_value::<Atom<'de>>()?
-                    .as_str()
-                    .map_or_else(SharedStr::default, SharedStr::new);
+                self.id = map.next_value::<Atom<'de>>()?.as_str().map_or_else(SharedStr::default, SharedStr::new);
             }
             "parentID" => {
                 self.parent = intern_parent_opt(map.next_value::<Atom<'de>>()?.as_str());
             }
             "projectID" => {
-                self.project = map
-                    .next_value::<Atom<'de>>()?
-                    .as_str()
-                    .map_or(OptInternedStr::EMPTY, intern_project);
+                self.project = map.next_value::<Atom<'de>>()?.as_str().map_or(OptInternedStr::EMPTY, intern_project);
             }
             "title" => {
                 self.title = map.next_value::<Atom<'de>>()?.into_boxed_str().unwrap_or_default();
             }
             "location" => {
-                self.directory = map.next_value::<WireLocation>()?.0;
+                self.location = map.next_value::<WireLocation>()?;
             }
             "time" => {
                 self.time = map.next_value::<WireTime>()?;
@@ -249,10 +245,7 @@ impl SessionFields {
                 self.cost = atom_f64_or_zero(&map.next_value::<Atom<'de>>()?);
             }
             "agent" => {
-                self.agent = map
-                    .next_value::<Atom<'de>>()?
-                    .as_str()
-                    .map_or(OptInternedStr::EMPTY, intern_agent_opt);
+                self.agent = map.next_value::<Atom<'de>>()?.as_str().map_or(OptInternedStr::EMPTY, intern_agent_opt);
             }
             "outcome" => {
                 let (outcome, custom) = SessionOutcome::parse(map.next_value::<Atom<'de>>()?.as_str());
@@ -276,12 +269,12 @@ impl SessionFields {
     }
 
     fn finish(self) -> SessionInfo {
-        SessionInfo {
+        let mut session = SessionInfo {
             id: self.id,
             parent: self.parent,
             project: self.project,
             title: self.title,
-            directory: self.directory,
+            directory: self.location.directory,
             updated: self.time.updated,
             model: self.model,
             cost: self.cost,
@@ -293,7 +286,9 @@ impl SessionFields {
             outcome: self.outcome,
             cold: SessionCold::pack(self.revert, self.custom_outcome, self.time.archived),
             browser: self.browser,
-        }
+        };
+        session.set_workspace_id(self.location.workspace_id);
+        session
     }
 }
 

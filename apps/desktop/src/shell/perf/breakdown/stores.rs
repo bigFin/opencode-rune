@@ -18,19 +18,12 @@ use std::collections::HashSet;
 
 use rune::Tracked;
 
-use super::{
-    attachment_heap_bytes, sat_sum, session_heap_bytes, string_set_bytes, table_bytes, vec_bytes,
-};
+use super::{attachment_heap_bytes, sat_sum, session_heap_bytes, string_set_bytes, table_bytes, vec_bytes};
 use crate::App;
 
 /// Appends disjoint, non-zero byte rows for unattributed desktop stores, HTTP/TLS pools, and
 /// rewind recording.
-pub(super) fn collect(
-    app: &App,
-    has_rune_rewind: bool,
-    seen_bytes: &mut HashSet<usize>,
-    push: &mut impl FnMut(&'static str, usize),
-) {
+pub(super) fn collect(app: &App, has_rune_rewind: bool, seen_bytes: &mut HashSet<usize>, push: &mut impl FnMut(&'static str, usize)) {
     if !has_rune_rewind {
         push("app.diag.rewind", Tracked::untracked(&app.diag.glitch).estimated_bytes());
     }
@@ -48,6 +41,7 @@ pub(super) fn collect(
         .saturating_add(crate::fulltext::estimated_bytes(app, seen_bytes, session_heap_bytes));
     push("app.search", search);
     push("app.external_sessions", crate::external_sessions::estimated_bytes(app));
+    push("app.external_history", crate::session::external_history::estimated_bytes(app));
     if let Some(add_menu) = app.kernel.slots.try_untracked(&crate::add_menu::ADD_MENU) {
         push("app.add_menu", add_menu.estimated_bytes());
     }
@@ -110,11 +104,7 @@ fn timeline_fx_bytes(app: &App) -> usize {
     let ends_bytes = Tracked::untracked(&app.timeline_fx.ends).estimated_bytes();
     let working_bytes = Tracked::untracked(&app.timeline_fx.working).estimated_bytes();
     let line_reveal_bytes = Tracked::untracked(&app.timeline_fx.line_hold).estimated_bytes();
-    let code_wrap_bytes = app
-        .kernel
-        .slots
-        .try_untracked(&crate::app::CODE_WRAP)
-        .map_or(0, |cw| cw.estimated_bytes());
+    let code_wrap_bytes = app.kernel.slots.try_untracked(&crate::app::CODE_WRAP).map_or(0, |cw| cw.estimated_bytes());
     disc_bytes
         .saturating_add(ends_bytes)
         .saturating_add(working_bytes)
@@ -127,9 +117,7 @@ fn timeline_fx_bytes(app: &App) -> usize {
 fn composer_attachments_bytes(app: &App, seen_bytes: &mut HashSet<usize>) -> usize {
     let queue = Tracked::untracked(app.composer_ext.attach.queue_tracked());
     let mut total = vec_bytes(&queue.files)
-        .saturating_add(sat_sum(
-            queue.files.iter().map(|att| attachment_heap_bytes(att, seen_bytes)),
-        ))
+        .saturating_add(sat_sum(queue.files.iter().map(|att| attachment_heap_bytes(att, seen_bytes))))
         .saturating_add(vec_bytes(&queue.paths))
         .saturating_add(vec_bytes(&queue.context))
         .saturating_add(vec_bytes(&queue.echoes));
@@ -147,44 +135,25 @@ fn composer_attachments_bytes(app: &App, seen_bytes: &mut HashSet<usize>) -> usi
     if let crate::attachments::uploads::Uploads::Uploading(list) = &queue.uploads {
         total = total.saturating_add(vec_bytes(list));
         for u in list {
-            total = total
-                .saturating_add(u.id.capacity())
-                .saturating_add(u.name.capacity())
-                .saturating_add(u.mime.capacity());
+            total = total.saturating_add(u.id.capacity()).saturating_add(u.name.capacity()).saturating_add(u.mime.capacity());
         }
     }
     for (s, id, text) in &queue.echoes {
-        total = total
-            .saturating_add(s.capacity())
-            .saturating_add(id.capacity())
-            .saturating_add(text.capacity());
+        total = total.saturating_add(s.capacity()).saturating_add(id.capacity()).saturating_add(text.capacity());
     }
-    if let Some(store) = app
-        .kernel
-        .slots
-        .try_untracked(&crate::plugin_host::services::composer_state::COMPOSER_ATTACHMENTS)
-    {
+    if let Some(store) = app.kernel.slots.try_untracked(&crate::plugin_host::services::composer_state::COMPOSER_ATTACHMENTS) {
         total = total
             .saturating_add(table_bytes::<String, (String, u64)>(store.id_to_entry.capacity()))
-            .saturating_add(sat_sum(
-                store
-                    .id_to_entry
-                    .iter()
-                    .map(|(id, (owner, _))| id.capacity().saturating_add(owner.capacity())),
-            ));
+            .saturating_add(sat_sum(store.id_to_entry.iter().map(|(id, (owner, _))| id.capacity().saturating_add(owner.capacity()))));
         if let Ok(added) = store.in_flight_added.try_borrow() {
             total = total
                 .saturating_add(table_bytes::<String, String>(added.capacity()))
-                .saturating_add(sat_sum(
-                    added.iter().map(|(k, v)| k.capacity().saturating_add(v.capacity())),
-                ));
+                .saturating_add(sat_sum(added.iter().map(|(k, v)| k.capacity().saturating_add(v.capacity()))));
         }
         if let Ok(removed) = store.in_flight_removed.try_borrow() {
             total = total
                 .saturating_add(table_bytes::<(String, String), ()>(removed.capacity()))
-                .saturating_add(sat_sum(
-                    removed.iter().map(|(p, id)| p.capacity().saturating_add(id.capacity())),
-                ));
+                .saturating_add(sat_sum(removed.iter().map(|(p, id)| p.capacity().saturating_add(id.capacity()))));
         }
     }
     total
@@ -224,10 +193,8 @@ fn side_panel_bytes(side: &crate::panels::SideState) -> usize {
         total = total.saturating_add(key.capacity());
     }
     for e in &side.adding {
-        total = total
-            .saturating_add(e.id.capacity())
-            .saturating_add(e.session_id.capacity())
-            .saturating_add(opt_cap(e.over.as_ref()));
+        total =
+            total.saturating_add(e.id.capacity()).saturating_add(e.session_id.capacity()).saturating_add(opt_cap(e.over.as_ref()));
     }
     for (sid, st) in &side.sessions {
         let tabs = &st.tab_state.tabs;

@@ -116,7 +116,7 @@ pub(super) fn filter_bar(s: &App, p: &Pal, scope: Option<&Scope>) -> Option<El> 
             }
         }
 
-        let busy = loading || opening;
+        let busy = loading || opening || data.is_some_and(|data| data.discovering());
         let mut refresh = chip(p, "home-external-refresh", "Refresh", false, busy);
         if !busy {
             let scope = scope.clone();
@@ -256,6 +256,9 @@ pub(super) fn filter_bar(s: &App, p: &Pal, scope: Option<&Scope>) -> Option<El> 
                 wrap = wrap.child(text(message.clone()).key("home-external-status").font(UI_SMALL).color(p.danger).wrap().px(4.0));
             }
             Some(State::Ready { data, .. }) => {
+                if data.discovering() {
+                    wrap = wrap.child(text("Loading more harnesses…").key("home-external-status").font(UI_SMALL).color(p.muted).px(4.0));
+                }
                 if !s.can_write() {
                     wrap = wrap.child(
                         text("Server is read-only: you can browse external sessions, but opening is disabled.")

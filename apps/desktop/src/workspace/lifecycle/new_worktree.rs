@@ -217,9 +217,9 @@ impl App {
         self.job(move |srv| {
             let body = serde_json::json!({ "projectID": pid });
             let listed = if srv.write("POST", "/api/worktree/refresh", Some(body)).is_ok() {
-                srv.get(&format!("/api/worktree?projectID={}", crate::switcher::encode(&pid)))
-                    .ok()
-                    .map(|v| (opencode_kit::model::parse_worktrees(&v, &root), opencode_kit::model::parse_managed_worktrees(&v, &root)))
+                srv.get(&format!("/api/worktree?projectID={}", crate::switcher::encode(&pid))).ok().map(|v| {
+                    (opencode_kit::model::parse_worktrees(&v, &root), opencode_kit::model::parse_managed_worktrees(&v, &root))
+                })
             } else {
                 None
             };
@@ -237,7 +237,8 @@ impl App {
     /// an unlisted external worktree, and lists that single project's worktrees without querying all
     /// `N` Git projects on the FIFO fetch thread.
     fn ensure_draft_worktrees(&mut self) {
-        if !matches!(*self.route, Route::Draft(_)) || !self.live() || self.fixture_run.stage.is_some() || crate::reconnect::down(self) {
+        if !matches!(*self.route, Route::Draft(_)) || !self.live() || self.fixture_run.stage.is_some() || crate::reconnect::down(self)
+        {
             return;
         }
         let raw_dir = self.draft_dir();
@@ -284,7 +285,9 @@ impl App {
                         return;
                     }
                     let root = if loc.canonical.is_empty() { &loc.project_directory } else { &loc.canonical };
-                    if !root.is_empty() && !opencode_kit::path::same(opencode_kit::path::trim(root), opencode_kit::path::trim(&dir_owned)) {
+                    if !root.is_empty()
+                        && !opencode_kit::path::same(opencode_kit::path::trim(root), opencode_kit::path::trim(&dir_owned))
+                    {
                         opencode_kit::model::add_project_sandbox(&loc.project_id, dir_owned.clone());
                     }
                     if s.project(&loc.project_id).is_none() {
@@ -367,6 +370,7 @@ impl Feature<App> for WorkspaceToolsFeature {
             .register_slot(&crate::fulltext::FULLTEXT)
             .register_slot(&crate::home_search::HOME_SEARCH)
             .register_slot(&crate::external_sessions::EXTERNAL_SESSIONS)
+            .register_slot(&crate::session::external_history::EXTERNAL_HISTORY)
             .register_slot(&crate::rune_mcp::RUNE_MCP)
             .register_slot(&crate::rune_mcp::RUNE_MCP_STAMP);
         builder.add_command(
@@ -397,33 +401,26 @@ impl Feature<App> for WorkspaceToolsFeature {
                 })
                 .above(crate::view::home::browse::OVERLAY_ID),
         );
-        builder.add_setup("workspace_tools.home_search_waker", |s, waker| s.kernel.slots.get_mut(&crate::home_search::HOME_SEARCH).set_waker(waker));
+        builder.add_setup("workspace_tools.home_search_waker", |s, waker| {
+            s.kernel.slots.get_mut(&crate::home_search::HOME_SEARCH).set_waker(waker)
+        });
         builder.add_setup("workspace_tools.rune_mcp", |s, waker| {
             s.setup_rune_mcp(waker);
             rune::marks::mark("mcp.setup");
         });
-        builder.schedule(
-            crate::tick::stage::DERIVE_SEARCH,
-            "workspace_tools.home_search",
-            |s, _, tx| s.poll_home_search(tx),
-        );
-        builder.schedule(
-            crate::tick::stage::DERIVE_SEARCH,
-            "workspace_tools.external_sessions",
-            |s, _, tx| s.poll_external_sessions(tx),
-        );
-        builder.schedule(
-            crate::tick::stage::DERIVE_COMPOSER,
-            "workspace_tools.branch_picker",
-            |s, now, tx| s.poll_branch_picker(now, tx),
-        );
+        builder.schedule(crate::tick::stage::DERIVE_SEARCH, "workspace_tools.home_search", |s, _, tx| s.poll_home_search(tx));
+        builder.schedule(crate::tick::stage::DERIVE_SEARCH, "workspace_tools.external_sessions", |s, _, tx| {
+            s.poll_external_sessions(tx)
+        });
+        builder.schedule(crate::tick::stage::DERIVE_SEARCH, "workspace_tools.external_history", |s, _, tx| {
+            crate::session::external_history::poll(s, tx)
+        });
+        builder.schedule(crate::tick::stage::DERIVE_COMPOSER, "workspace_tools.branch_picker", |s, now, tx| {
+            s.poll_branch_picker(now, tx)
+        });
         // Known: reads `mcp_tools_generation` updated by `plugin_host.poll` (`contrib::sync`).
         builder
-            .schedule(
-                crate::tick::stage::REACT_PANELS,
-                "workspace_tools.rune_mcp",
-                |s, _, tx| crate::rune_mcp::poll(s, tx),
-            )
+            .schedule(crate::tick::stage::REACT_PANELS, "workspace_tools.rune_mcp", |s, _, tx| crate::rune_mcp::poll(s, tx))
             .after("plugin_host.poll");
     }
 }

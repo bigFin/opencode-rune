@@ -75,11 +75,7 @@ struct SharedCostBumps {
 
 impl SharedCostBumps {
     const fn new() -> Self {
-        Self {
-            cost_only: BumpCounter::new(),
-            non_lineage: BumpCounter::new(),
-            non_cost_lineage: BumpCounter::new(),
-        }
+        Self { cost_only: BumpCounter::new(), non_lineage: BumpCounter::new(), non_cost_lineage: BumpCounter::new() }
     }
 
     fn record_cost_only(&self, id: u64, before: u64, after: u64) {
@@ -427,6 +423,7 @@ pub(crate) fn session_info_eq(a: &SessionInfo, b: &SessionInfo) -> bool {
         && *project == b.project
         && *title == b.title
         && *directory == b.directory
+        && a.workspace_id() == b.workspace_id()
         && *updated == b.updated
         && *model == b.model
         && cost.to_bits() == b.cost.to_bits()

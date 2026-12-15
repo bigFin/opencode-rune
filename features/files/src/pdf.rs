@@ -29,10 +29,7 @@ pub struct FilePdf {
 impl FilePdf {
     /// Toolbar metadata items (`PDF · 142 KB`), matching `image::FileImage::meta`.
     pub fn meta(&self) -> Vec<String> {
-        vec![
-            opencode_i18n::t!("model.details.input.pdf").to_owned(),
-            opencode_i18n::bytes(self.size as u64),
-        ]
+        vec![opencode_i18n::t!("model.details.input.pdf").to_owned(), opencode_i18n::bytes(self.size as u64)]
     }
 
     /// Whether this PDF currently holds buffered bytes (false when oversized or already evicted).
@@ -51,9 +48,7 @@ impl FilePdf {
 
 /// Whether `path` names a `.pdf` document (non-empty stem, case-insensitive extension).
 pub fn is_pdf(path: &str) -> bool {
-    opencode_kit::path::basename(path)
-        .rsplit_once('.')
-        .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("pdf"))
+    opencode_kit::path::basename(path).rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("pdf"))
 }
 
 /// Confinement decision for reading a `.pdf` file on the active server.
@@ -70,13 +65,7 @@ pub(crate) enum LocalPdfCheck {
 
 /// Verifies local `.pdf` confinement before reading bytes so symlinks, junctions, and UNC/autofs
 /// paths cannot bypass workspace containment on native local servers.
-pub(crate) fn check_local_pdf(
-    host: &dyn FilesHost,
-    server: &Server,
-    sid: &str,
-    directory: &str,
-    path: &str,
-) -> LocalPdfCheck {
+pub(crate) fn check_local_pdf(host: &dyn FilesHost, server: &Server, sid: &str, directory: &str, path: &str) -> LocalPdfCheck {
     if !server.is_local() || crate::data::is_virtual(path) {
         return LocalPdfCheck::Remote;
     }
@@ -93,13 +82,8 @@ pub(crate) fn check_local_pdf(
                 _ => LocalPdfCheck::Refused,
             };
         }
-        let root = host
-            .session_physical_directory(sid)
-            .unwrap_or_else(|| directory.to_owned());
-        let candidate = std::path::Path::new(&root)
-            .join(path)
-            .to_string_lossy()
-            .into_owned();
+        let root = host.session_physical_directory(sid).unwrap_or_else(|| directory.to_owned());
+        let candidate = std::path::Path::new(&root).join(path).to_string_lossy().into_owned();
         match browser_policy::verify_within_root(&candidate, &root, true) {
             Some(verified) => LocalPdfCheck::Verified(verified),
             None => LocalPdfCheck::Refused,
@@ -136,9 +120,14 @@ pub(crate) fn prepare_pdf_read(
 /// `/api/fs/read/...`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn refuse_local_pdf(host: &mut dyn FilesHost, sid: &str, path: &str) {
-    host.files_mut().clear_read_and_set_doc(sid, path, |d| d.set_missing(), |ws, _| {
-        ws.pdfs.remove(path);
-    });
+    host.files_mut().clear_read_and_set_doc(
+        sid,
+        path,
+        |d| d.set_missing(),
+        |ws, _| {
+            ws.pdfs.remove(path);
+        },
+    );
     host.close_pdf_preview(sid, path);
 }
 
@@ -154,11 +143,7 @@ pub(crate) fn read_verified_local(path: &str) -> crate::data::FilePayload {
         if e.kind() == std::io::ErrorKind::NotFound {
             crate::data::FilePayload::Missing
         } else {
-            crate::data::FilePayload::Failed(WireError {
-                method: "GET",
-                path: path.to_owned(),
-                kind: WireKind::Other(e.to_string()),
-            })
+            crate::data::FilePayload::Failed(WireError::new("GET", path, WireKind::Other(e.to_string())))
         }
     };
     let file = match std::fs::File::open(path) {
@@ -202,26 +187,20 @@ pub(crate) fn unavailable_media_stage<H: FilesHost + 'static>(
     primary: Option<El>,
 ) -> El {
     let outside = crate::data::is_outside(path);
-    let can_reveal = !crate::data::is_virtual(path)
-        && if outside { s.can_reveal_outside() } else { s.can_open_in() };
+    let can_reveal = !crate::data::is_virtual(path) && if outside { s.can_reveal_outside() } else { s.can_open_in() };
     let mut actions: Vec<El> = primary.into_iter().collect();
     if can_reveal {
         let at = path.to_owned();
         let label = opencode_i18n::t!("plugin.file.view.reveal", app = s.open_in_finder_label());
         let variant = if actions.is_empty() { ButtonVariant::Neutral } else { ButtonVariant::Ghost };
-        actions.push(
-            ui_button(label, variant)
-                .build(&kit(p))
-                .key(reveal_key)
-                .on_press(move |h: &mut H, tx: &mut Tx| {
-                    tx.instant();
-                    if opencode_kit::path::is_absolute(&at) {
-                        crate::links::reveal_outside_file(h, &at);
-                    } else {
-                        h.open_in_reveal(&at);
-                    }
-                }),
-        );
+        actions.push(ui_button(label, variant).build(&kit(p)).key(reveal_key).on_press(move |h: &mut H, tx: &mut Tx| {
+            tx.instant();
+            if opencode_kit::path::is_absolute(&at) {
+                crate::links::reveal_outside_file(h, &at);
+            } else {
+                h.open_in_reveal(&at);
+            }
+        }));
     }
     let mut card = col()
         .key(card_key)
@@ -238,33 +217,20 @@ pub(crate) fn unavailable_media_stage<H: FilesHost + 'static>(
         }
         card = card.child(bar);
     }
-    el().key(stage_key)
-        .grow(1.0)
-        .min_h(0.0)
-        .w_full()
-        .fill(p.layer1)
-        .padding(24.0)
-        .center()
-        .child(card)
+    el().key(stage_key).grow(1.0).min_h(0.0).w_full().fill(p.layer1).padding(24.0).center().child(card)
 }
 
 /// Generic fallback stage rendered when the host cannot display an inline PDF preview (for
 /// example oversized PDFs or hosts without a browser engine).
 pub(crate) fn fallback_stage<H: FilesHost + 'static>(s: &H, p: &Pal, path: &str, size: usize) -> El {
-    let primary = (!crate::data::is_outside(path) && s.can_open_in())
-        .then(|| s.open_in_current())
-        .flatten()
-        .map(|cur| {
-            let at = path.to_owned();
-            let label = opencode_i18n::t!("plugin.file.open.ariaLabel", app = cur.label);
-            ui_button(label, ButtonVariant::Neutral)
-                .build(&kit(p))
-                .key("artifact-pdf-open-in")
-                .on_press(move |h: &mut H, tx: &mut Tx| {
-                    tx.instant();
-                    h.open_in_launch_current(&at, false, false);
-                })
-        });
+    let primary = (!crate::data::is_outside(path) && s.can_open_in()).then(|| s.open_in_current()).flatten().map(|cur| {
+        let at = path.to_owned();
+        let label = opencode_i18n::t!("plugin.file.open.ariaLabel", app = cur.label);
+        ui_button(label, ButtonVariant::Neutral).build(&kit(p)).key("artifact-pdf-open-in").on_press(move |h: &mut H, tx: &mut Tx| {
+            tx.instant();
+            h.open_in_launch_current(&at, false, false);
+        })
+    });
     let kind = opencode_i18n::t!("model.details.input.pdf");
     unavailable_media_stage(
         s,

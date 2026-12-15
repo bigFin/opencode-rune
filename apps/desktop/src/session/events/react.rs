@@ -7,8 +7,8 @@ use rune::Tx;
 use serde_json::Value;
 
 use super::{
-    StreamEvent, TAIL_CHANGE, TailChange, animates_transcript, event_ms,
-    is_execution_ended, is_shutdown_interrupt, reply_request_id, tail_event,
+    StreamEvent, TAIL_CHANGE, TailChange, animates_transcript, event_ms, is_execution_ended, is_shutdown_interrupt, reply_request_id,
+    tail_event,
 };
 use crate::{App, Route, Source, servers};
 
@@ -38,9 +38,7 @@ impl App {
             let delivery_open = |kind: &str| {
                 e.done.inbox
                     && !e.done.transcript
-                    && ((ty == "session.inbox.enqueued"
-                        && e.data["item"]["type"] == "user"
-                        && e.data["item"]["delivery"] == kind)
+                    && ((ty == "session.inbox.enqueued" && e.data["item"]["type"] == "user" && e.data["item"]["delivery"] == kind)
                         || (ty == "session.inbox.delivery.changed" && e.data["delivery"] == kind))
             };
             let (queue_open, steer_open) = (delivery_open("queue"), delivery_open("steer"));
@@ -71,24 +69,16 @@ impl App {
                 && self.timeline_fx.ends.can_launch_prompt(id)
                 && let Some(face) = &e.done.queued_face
             {
-                let key = crate::queue::row_key_id(
-                    crate::queue::QueueHost::queue_ops(self).get(id),
-                    &face.id,
-                );
+                let key = crate::queue::row_key_id(crate::queue::QueueHost::queue_ops(self).get(id), &face.id);
                 tx.motion(opencode_ui::roll::SLIDE);
-                let gate = session_view::TimelineHost::working_state(self)
-                    .fades
-                    .launch(&face.id);
+                let gate = session_view::TimelineHost::working_state(self).fades.launch(&face.id);
                 tx.launch_gated(key, face.face.clone(), gate);
                 Some(face.row.clone())
             } else {
                 None
             };
             let live = (e.done.transcript || e.done.inbox || e.done.status) && tail_event(ty);
-            let is_none = !matches!(
-                self.kernel.slots.untracked(&TAIL_CHANGE),
-                TailChange::Live { .. } | TailChange::Page
-            );
+            let is_none = !matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::Live { .. } | TailChange::Page);
             if from.is_some() || (live && is_none) {
                 let route = (*self.route).clone();
                 *self.kernel.slots.get_mut(&TAIL_CHANGE) = TailChange::Live { route, from };
@@ -110,11 +100,7 @@ impl App {
     /// to Send, and a resumed run turns them around again. Opt the tail in as a stream event does,
     /// so the resized row glides on its springs instead of snapping.
     pub(crate) fn tail_moves(&mut self, sid: &str) {
-        if !self.showing_here(sid)
-            || matches!(
-                self.kernel.slots.untracked(&TAIL_CHANGE),
-                TailChange::Live { .. } | TailChange::Page
-            )
+        if !self.showing_here(sid) || matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::Live { .. } | TailChange::Page)
         {
             return;
         }
@@ -132,9 +118,7 @@ impl App {
         if matches!(self.kernel.slots.untracked(&TAIL_CHANGE), TailChange::None) {
             return;
         }
-        let TailChange::Live { route, from } =
-            std::mem::take(self.kernel.slots.get_mut(&TAIL_CHANGE))
-        else {
+        let TailChange::Live { route, from } = std::mem::take(self.kernel.slots.get_mut(&TAIL_CHANGE)) else {
             return;
         };
         let Route::Session { id, .. } = &route else {
@@ -142,11 +126,7 @@ impl App {
         };
         // Only a step the drop left open is a gap: `UNSEEN` alone marks none yet.
         let has_gap = self.transcript_edits.has_visible_gap(id);
-        if *self.route != route
-            || !self.timeline_fx.ends.at_end(id)
-            || self.timeline_fx.ends.due(id)
-            || has_gap
-        {
+        if *self.route != route || !self.timeline_fx.ends.at_end(id) || self.timeline_fx.ends.due(id) || has_gap {
             return;
         }
         let stack = format!("scroll-{id}/timeline");
@@ -201,10 +181,7 @@ impl App {
             }
             crate::plugin_host::server_event(self, ty, &e.data);
         }
-        if matches!(
-            ty,
-            "session.text.delta" | "session.reasoning.delta" | "session.tool.progress"
-        ) {
+        if matches!(ty, "session.text.delta" | "session.reasoning.delta" | "session.tool.progress") {
             crate::speech::event(self, ty, data, sid);
             let shows_family = (ty == "session.text.delta").then(|| {
                 let shows = self.shows_transcript(sid);
@@ -215,14 +192,10 @@ impl App {
             });
             return done.transcript
                 && (self.showing_transcript_directly(sid)
-                    || (done.child_summary
-                        && shows_family.unwrap_or_else(|| self.shows_transcript(sid))));
+                    || (done.child_summary && shows_family.unwrap_or_else(|| self.shows_transcript(sid))));
         }
         let mut changed = (is_execution_ended(ty)
-            || matches!(
-                ty,
-                "session.tool.called" | "session.reasoning.started" | "session.execution.started"
-            ))
+            || matches!(ty, "session.tool.called" | "session.reasoning.started" | "session.execution.started"))
             && self.note_agent(ty, data, sid);
         changed |= crate::subagents::marks::event(self, ty, data, sid, &done.deleted);
         changed |= done.status | self.status_landed(ty, data) | self.note_review_event(ty, data);
@@ -230,13 +203,7 @@ impl App {
         if ty.starts_with("pty.") || ty.starts_with("persistent-pty.") {
             changed |= self.apply_pty_event(ty, data);
         }
-        if matches!(
-            ty,
-            "session.execution.succeeded"
-                | "session.execution.failed"
-                | "permission.asked"
-                | "form.created"
-        ) {
+        if matches!(ty, "session.execution.succeeded" | "session.execution.failed" | "permission.asked" | "form.created") {
             crate::notifications::event(self, e, sid);
             crate::sounds::event(self, e, sid);
         }
@@ -271,6 +238,11 @@ impl App {
             self.selected_landed(sid, selected);
         }
         changed |= done.info || (done.usage_only && self.shows_session_usage(sid));
+        // Shared session rows are updated once, but each window owns its own history
+        // slot. Even a move back to the same location deletes the server snapshot.
+        if !sid.is_empty() && matches!(ty, "session.moved" | "session.metadata.updated") {
+            changed |= crate::session::external_history::on_session_event(self, ty, sid, data);
+        }
         if ty == "session.moved" {
             // Re-selecting a restored folder leaves both directory and project unchanged.
             if let Some(directory) = data["location"]["directory"].as_str() {
@@ -286,25 +258,13 @@ impl App {
         }
         if matches!(
             ty,
-            "session.deleted"
-                | "session.archived"
-                | "session.unarchived"
-                | "session.created"
-                | "session.renamed"
-                | "session.moved"
+            "session.deleted" | "session.archived" | "session.unarchived" | "session.created" | "session.renamed" | "session.moved"
         ) {
-            changed |= self.sync_home_project_sessions_event(
-                &servers::runtime::active(self).clone(),
-                ty,
-                data,
-                &done.deleted,
-            );
+            changed |= self.sync_home_project_sessions_event(&servers::runtime::active(self).clone(), ty, data, &done.deleted);
         }
         // A transcript shows only in its own family's page, and a child's steady text/reasoning
         // deltas leave its parent card unchanged unless the child itself is open.
-        changed |= done.transcript
-            && (self.showing_transcript_directly(sid)
-                || (done.child_summary && self.shows_transcript(sid)));
+        changed |= done.transcript && (self.showing_transcript_directly(sid) || (done.child_summary && self.shows_transcript(sid)));
         if ty == "session.step.failed" {
             changed |= crate::free_limit::on_step_failed(self, data);
             if matches!(&*self.route, Route::Session { id, .. } if id.as_str() == sid) {
@@ -312,16 +272,11 @@ impl App {
                 changed |= crate::rewind::take_back::recall_on_limit(self, sid, data);
             }
         }
-        changed |=
-            crate::go_limit::on_event(self, ty, sid, data, &done.deleted, done.selected.is_some());
+        changed |= crate::go_limit::on_event(self, ty, sid, data, &done.deleted, done.selected.is_some());
         if !sid.is_empty() {
             match ty {
-                "session.execution.started"
-                | "session.inbox.delivered"
-                | "session.prompted"
-                | "session.user.message"
-                    if self.showing_here(sid)
-                        || rune::Tracked::untracked(&self.transcripts).contains_key(sid) =>
+                "session.execution.started" | "session.inbox.delivered" | "session.prompted" | "session.user.message"
+                    if self.showing_here(sid) || rune::Tracked::untracked(&self.transcripts).contains_key(sid) =>
                 {
                     let transcripts = rune::Tracked::untracked(&self.transcripts);
                     let reloads = self.transcript_edits.step_reloads();
@@ -331,8 +286,7 @@ impl App {
                     reloads.insert(sid.to_owned());
                 }
                 "session.deleted" => {
-                    self.transcript_edits
-                        .retain_gaps(|id| id != sid && !done.deleted.iter().any(|d| d == id));
+                    self.transcript_edits.retain_gaps(|id| id != sid && !done.deleted.iter().any(|d| d == id));
                 }
                 t if is_execution_ended(t) && !is_shutdown_interrupt(ty, data) => {
                     self.transcript_edits.step_reloads().remove(sid);
@@ -367,10 +321,7 @@ impl App {
         }
         if ty == "plugin.updated" {
             crate::settings::pages::extensions::on_plugin_updated(self);
-            crate::settings::pages::project_extensions::on_updated(
-                self,
-                data["eventLocation"]["directory"].as_str(),
-            );
+            crate::settings::pages::project_extensions::on_updated(self, data["eventLocation"]["directory"].as_str());
         }
         #[cfg(not(target_arch = "wasm32"))]
         match ty {
@@ -389,12 +340,7 @@ impl App {
                 if ty == "session.deleted"
                     && let Some(parent) = done.deleted_parent.as_deref()
                 {
-                    changed |= crate::surfaces::browser::rpc::on_descendant_removed(
-                        self,
-                        &srv,
-                        parent,
-                        tx.as_deref_mut(),
-                    );
+                    changed |= crate::surfaces::browser::rpc::on_descendant_removed(self, &srv, parent, tx.as_deref_mut());
                 }
             }
             "session.execution.started" if !sid.is_empty() => {
@@ -403,18 +349,10 @@ impl App {
             }
             t if is_execution_ended(t) && !is_shutdown_interrupt(ty, data) && !sid.is_empty() => {
                 let srv = servers::runtime::active(self).clone();
-                changed |= crate::surfaces::browser::rpc::on_execution_ended(
-                    self,
-                    &srv,
-                    sid,
-                    tx.as_deref_mut(),
-                );
+                changed |= crate::surfaces::browser::rpc::on_execution_ended(self, &srv, sid, tx.as_deref_mut());
             }
             "location.shutdown" => {
-                if let Some(dir) = data["eventLocation"]["directory"]
-                    .as_str()
-                    .filter(|d| !d.is_empty())
-                {
+                if let Some(dir) = data["eventLocation"]["directory"].as_str().filter(|d| !d.is_empty()) {
                     let srv = servers::runtime::active(self).clone();
                     crate::surfaces::browser::rpc::on_location_shutdown(self, &srv, dir);
                 }
@@ -442,19 +380,13 @@ impl App {
                 let branch = data["branch"].as_str().map(str::to_owned);
                 let server = servers::runtime::active(self).clone();
                 let detached = branch.as_deref().is_none_or(str::is_empty);
-                self.sidebar_inbox
-                    .branches
-                    .updated_vcs(&server, dir, branch.clone(), detached);
+                self.sidebar_inbox.branches.updated_vcs(&server, dir, branch.clone(), detached);
                 crate::view::location_card::branch_updated(self, &server, dir, branch.clone());
                 self.note_review_branch_updated(dir, branch);
                 true
             }
             "permission.asked" | "form.created" => {
-                let id = if data["form"].is_object() {
-                    &data["form"]["id"]
-                } else {
-                    &data["id"]
-                };
+                let id = if data["form"].is_object() { &data["form"]["id"] } else { &data["id"] };
                 if let Some(id) = id.as_str() {
                     self.sidebar_inbox.asked(id, event_ms(data, *self.now_ms));
                 }
@@ -462,15 +394,8 @@ impl App {
             }
             "permission.replied" | "form.replied" | "form.cancelled" => {
                 let rid = reply_request_id(ty, data);
-                self.kernel
-                    .slots
-                    .get_mut(&crate::question::QUESTION)
-                    .forget(rid);
-                self.kernel
-                    .slots
-                    .get_mut(&crate::permission::PERMISSION_SENT)
-                    .0
-                    .remove(rid);
+                self.kernel.slots.get_mut(&crate::question::QUESTION).forget(rid);
+                self.kernel.slots.get_mut(&crate::permission::PERMISSION_SENT).0.remove(rid);
                 false
             }
             _ => false,

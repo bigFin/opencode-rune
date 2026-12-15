@@ -42,9 +42,13 @@ fn is_message_route(path: &str) -> bool {
 /// Inline reads are bounded *before* JSON decoding, including chunked and decompressed bodies.
 fn inline_limit(path: &str) -> u64 {
     let route = path.split('?').next().unwrap_or(path);
-    if route.starts_with("/api/fs/read/") { 16 << 20 }
-    else if is_message_route(path) { MESSAGE_INLINE_LIMIT }
-    else { 64 << 20 }
+    if route.starts_with("/api/fs/read/") {
+        16 << 20
+    } else if is_message_route(path) {
+        MESSAGE_INLINE_LIMIT
+    } else {
+        64 << 20
+    }
 }
 
 /// How long an idle kept-alive connection is reused: under the server's own keep-alive (5 s), so
@@ -112,11 +116,26 @@ impl Server {
     }
 
     /// One request: `body` sent as JSON when there is one, `timeout` for the whole exchange.
-    pub(crate) fn exchange(&self, method: &'static str, path: &str, body: Option<&[u8]>, timeout: Option<Duration>, headers: &[(&str, &str)]) -> Result<Answer, WireError> {
+    pub(crate) fn exchange(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<&[u8]>,
+        timeout: Option<Duration>,
+        headers: &[(&str, &str)],
+    ) -> Result<Answer, WireError> {
         self.exchange_with_limit(method, path, body, timeout, headers, inline_limit(path))
     }
 
-    pub(crate) fn exchange_with_limit(&self, method: &'static str, path: &str, body: Option<&[u8]>, timeout: Option<Duration>, headers: &[(&str, &str)], limit: u64) -> Result<Answer, WireError> {
+    pub(crate) fn exchange_with_limit(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<&[u8]>,
+        timeout: Option<Duration>,
+        headers: &[(&str, &str)],
+        limit: u64,
+    ) -> Result<Answer, WireError> {
         let url = format!("{}{path}", self.base);
         let fail = |kind| WireError::new(method, path, kind);
         let a = self.agent();
@@ -124,16 +143,31 @@ impl Server {
             ("GET", _) => self.dress_with_limit(a.get(url), headers, timeout, limit).call(),
             ("HEAD", _) => self.dress_with_limit(a.head(url), headers, timeout, limit).call(),
             ("DELETE", None) => self.dress_with_limit(a.delete(url), headers, timeout, limit).call(),
-            ("DELETE", Some(b)) => self.dress_with_limit(a.delete(url).force_send_body(), headers, timeout, limit).header("Content-Type", "application/json").send(b),
-            ("PATCH", b) => self.dress_with_limit(a.patch(url), headers, timeout, limit).header("Content-Type", "application/json").send(b.unwrap_or(&b"{}"[..])),
-            ("PUT", b) => self.dress_with_limit(a.put(url), headers, timeout, limit).header("Content-Type", "application/json").send(b.unwrap_or(&b"{}"[..])),
-            (_, b) => self.dress_with_limit(a.post(url), headers, timeout, limit).header("Content-Type", "application/json").send(b.unwrap_or(&b"{}"[..])),
+            // Explicitly empty POSTs have no JSON entity. None retains the legacy {} default.
+            ("POST", Some(b @ [])) => self.dress_with_limit(a.post(url), headers, timeout, limit).send(b),
+            ("DELETE", Some(b)) => self
+                .dress_with_limit(a.delete(url).force_send_body(), headers, timeout, limit)
+                .header("Content-Type", "application/json")
+                .send(b),
+            ("PATCH", b) => self
+                .dress_with_limit(a.patch(url), headers, timeout, limit)
+                .header("Content-Type", "application/json")
+                .send(b.unwrap_or(&b"{}"[..])),
+            ("PUT", b) => self
+                .dress_with_limit(a.put(url), headers, timeout, limit)
+                .header("Content-Type", "application/json")
+                .send(b.unwrap_or(&b"{}"[..])),
+            (_, b) => self
+                .dress_with_limit(a.post(url), headers, timeout, limit)
+                .header("Content-Type", "application/json")
+                .send(b.unwrap_or(&b"{}"[..])),
         };
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut resp = sent.map_err(|e| fail(transport(e)))?;
         let first_byte = Instant::now();
         let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
-        let (status, content_type, location) = (resp.status().as_u16(), header("content-type").unwrap_or_default(), header("location"));
+        let (status, content_type, location) =
+            (resp.status().as_u16(), header("content-type").unwrap_or_default(), header("location"));
         let retry_after = Answer::parse_retry_after(resp.headers());
         #[cfg(target_arch = "wasm32")]
         if matches!(status, 401 | 403) {
@@ -178,7 +212,9 @@ impl Server {
                 let probe_len = usize::try_from(probe).unwrap_or(usize::MAX).min(bytes.len());
                 if (probe_len as u64 == probe || declared_large || exceeded.is_some())
                     && let Some(kind) = super::output_head::partial(&bytes[..probe_len])
-                    && (declared_large || exceeded.is_some() || matches!(kind, WireKind::PartialOutput { at_least, .. } if at_least > 2 << 20))
+                    && (declared_large
+                        || exceeded.is_some()
+                        || matches!(kind, WireKind::PartialOutput { at_least, .. } if at_least > 2 << 20))
                 {
                     return Err(fail(kind));
                 }
@@ -192,25 +228,19 @@ impl Server {
                     ));
                 }
                 if bytes.len() as u64 > limit {
-                    return Err(fail(
-                        super::output_head::partial(&bytes)
-                            .unwrap_or(WireKind::TooLarge { limit, length: None }),
-                    ));
+                    return Err(fail(super::output_head::partial(&bytes).unwrap_or(WireKind::TooLarge { limit, length: None })));
                 }
                 bytes
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let mut reader = resp.body_mut().as_reader();
-                let reserve = if declared_large {
-                    8 << 10
-                } else {
-                    length.map_or(0, |n| usize::try_from(n.min(limit)).unwrap_or(0))
-                };
+                let reserve = if declared_large { 8 << 10 } else { length.map_or(0, |n| usize::try_from(n.min(limit)).unwrap_or(0)) };
                 let mut bytes = Vec::with_capacity(reserve);
                 let read = |e| fail(crate::wire_error::read_failure(e));
                 (&mut reader).take(probe).read_to_end(&mut bytes).map_err(read)?;
-                if bytes.len() as u64 == probe && let Some(kind) = super::output_head::partial(&bytes)
+                if bytes.len() as u64 == probe
+                    && let Some(kind) = super::output_head::partial(&bytes)
                     && (declared_large || matches!(kind, WireKind::PartialOutput { at_least, .. } if at_least > 2 << 20))
                 {
                     return Err(fail(kind));
@@ -233,7 +263,10 @@ impl Server {
             // ureq enforces the limit on decoded bytes, not just the advertised transfer length.
             resp.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| fail(transport(e)))?
         };
-        if status == 429 && body.is_empty() && let Some(delay) = retry_after {
+        if status == 429
+            && body.is_empty()
+            && let Some(delay) = retry_after
+        {
             let secs = delay.as_secs().max(1);
             return Ok(Answer {
                 status,
@@ -321,23 +354,22 @@ impl Server {
     /// when `single_message` is true.
     pub(crate) fn read_inline_page(&self, path: &str, single_message: bool) -> Result<Value, WireError> {
         let limit = if single_message { SINGLE_MESSAGE_INLINE_LIMIT } else { MESSAGE_INLINE_LIMIT };
-        self.exchange_with_limit("GET", path, None, Some(Duration::from_secs(60)), &[], limit)?
-            .json("GET", path)
-            .map(|(v, _, _)| v)
+        self.exchange_with_limit("GET", path, None, Some(Duration::from_secs(60)), &[], limit)?.json("GET", path).map(|(v, _, _)| v)
     }
 
     /// Raw bytes from `path` up to `limit` bytes (for explicit binary viewers such as PDF and
     /// Office documents whose payloads exceed the 16 MiB inline `/api/fs/read/` cap).
     pub fn get_bytes_with_limit(&self, path: &str, limit: u64) -> Result<Vec<u8>, WireError> {
-        let timeout = if limit > (64 << 20) {
-            Duration::from_secs(300)
-        } else {
-            Duration::from_secs(60)
-        };
+        let timeout = if limit > (64 << 20) { Duration::from_secs(300) } else { Duration::from_secs(60) };
         self.exchange_with_limit("GET", path, None, Some(timeout), &[], limit)?.bytes("GET", path)
     }
 
-    pub(crate) fn dress<B>(&self, mut req: ureq::RequestBuilder<B>, headers: &[(&str, &str)], timeout: Option<Duration>) -> ureq::RequestBuilder<B> {
+    pub(crate) fn dress<B>(
+        &self,
+        mut req: ureq::RequestBuilder<B>,
+        headers: &[(&str, &str)],
+        timeout: Option<Duration>,
+    ) -> ureq::RequestBuilder<B> {
         if let Some(a) = &self.auth {
             req = req.header("Authorization", a);
         }
@@ -353,7 +385,13 @@ impl Server {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn dress_with_limit<B>(&self, mut req: ureq::RequestBuilder<B>, headers: &[(&str, &str)], timeout: Option<Duration>, limit: u64) -> ureq::RequestBuilder<B> {
+    fn dress_with_limit<B>(
+        &self,
+        mut req: ureq::RequestBuilder<B>,
+        headers: &[(&str, &str)],
+        timeout: Option<Duration>,
+        limit: u64,
+    ) -> ureq::RequestBuilder<B> {
         if let Some(a) = &self.auth {
             req = req.header("Authorization", a);
         }
@@ -368,7 +406,13 @@ impl Server {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn dress_with_limit<B>(&self, req: ureq::RequestBuilder<B>, headers: &[(&str, &str)], timeout: Option<Duration>, _limit: u64) -> ureq::RequestBuilder<B> {
+    fn dress_with_limit<B>(
+        &self,
+        req: ureq::RequestBuilder<B>,
+        headers: &[(&str, &str)],
+        timeout: Option<Duration>,
+        _limit: u64,
+    ) -> ureq::RequestBuilder<B> {
         self.dress(req, headers, timeout)
     }
 }
@@ -376,10 +420,7 @@ impl Server {
 impl Answer {
     /// Parses the RFC 9110 `Retry-After` response header (delta-seconds or HTTP-date), if present.
     pub(crate) fn parse_retry_after(headers: &ureq::http::HeaderMap) -> Option<Duration> {
-        headers
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_retry_after)
+        headers.get("retry-after").and_then(|v| v.to_str().ok()).and_then(parse_retry_after)
     }
 
     /// A redirect or an error status as the error it is; `None` for a 2xx.
@@ -388,8 +429,9 @@ impl Answer {
             200..=299 => return None,
             300..=399 => WireKind::Redirected { status: self.status, location: self.location.clone() },
             400.. => {
-                let (tag, message) = explanation(&self.content_type, &self.body);
-                WireKind::Status { status: self.status, tag, message }
+                let (tag, message, field) = explanation(&self.content_type, &self.body);
+                let kind = WireKind::Status { status: self.status, tag, message };
+                return Some(WireError { field, ..WireError::new(method, path, kind) });
             }
             _ => WireKind::NotOpenCode { status: self.status, what: "an informational answer".into() },
         };
@@ -424,10 +466,19 @@ impl Answer {
             return Ok((T::default(), 0, parsing));
         }
         if !json {
-            return Err(WireError::new(method, path, WireKind::NotOpenCode { status: self.status, what: kind_of(&self.content_type, self.body.is_empty()) }));
+            return Err(WireError::new(
+                method,
+                path,
+                WireKind::NotOpenCode { status: self.status, what: kind_of(&self.content_type, self.body.is_empty()) },
+            ));
         }
-        let value = decode(&self.body)
-            .map_err(|e| WireError::new(method, path, WireKind::NotOpenCode { status: self.status, what: format!("JSON that doesn't parse ({e})") }))?;
+        let value = decode(&self.body).map_err(|e| {
+            WireError::new(
+                method,
+                path,
+                WireKind::NotOpenCode { status: self.status, what: format!("JSON that doesn't parse ({e})") },
+            )
+        })?;
         Ok((value, self.body.len(), parsing))
     }
 
@@ -445,7 +496,11 @@ impl Answer {
         }
         let t = self.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         if t.is_empty() || t == "text/html" {
-            return Err(WireError::new(method, path, WireKind::NotOpenCode { status: self.status, what: kind_of(&self.content_type, self.body.is_empty()) }));
+            return Err(WireError::new(
+                method,
+                path,
+                WireKind::NotOpenCode { status: self.status, what: kind_of(&self.content_type, self.body.is_empty()) },
+            ));
         }
         Ok(self.body)
     }

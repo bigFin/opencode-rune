@@ -9,12 +9,10 @@ pub use wire::{MessageStub, MessageStubKind, WireMessagePage, parse_fixture_json
 use serde_json::Value;
 
 use super::{
-    Assistant, AssistantCold, BrowserGrant, Compaction, Message, ModelRef, OptTimestamp,
-    PackedTokens, Part, Project, ProseText, ReasoningText, Retry, SessionCold, SessionInfo, SessionOutcome,
-    SharedStr, StepError, TextPhase, Tokens, ToolPayload, ToolStatus, i, inbox, intern_agent,
-    intern_agent_opt, intern_directory, intern_model_opt, intern_parent_opt, intern_project, model_of, notice,
-    parse_attachments, parse_user_attachments, s, set_user_comments, set_user_created,
-    set_user_files, strings, tool,
+    Assistant, AssistantCold, BrowserGrant, Compaction, Message, ModelRef, OptTimestamp, PackedTokens, Part, Project, ProseText,
+    ReasoningText, Retry, SessionCold, SessionInfo, SessionOutcome, SharedStr, StepError, TextPhase, Tokens, ToolPayload, ToolStatus,
+    i, inbox, intern_agent, intern_agent_opt, intern_directory, intern_model_opt, intern_parent_opt, intern_project, model_of,
+    notice, parse_attachments, parse_user_attachments, s, set_user_comments, set_user_created, set_user_files, strings, tool,
 };
 
 pub fn parse_projects(v: &Value) -> Vec<Project> {
@@ -26,7 +24,7 @@ pub fn parse_session(p: &Value) -> SessionInfo {
     let (outcome, custom_outcome) = SessionOutcome::parse(p["outcome"].as_str());
     let revert = p["revert"]["messageID"].as_str().map(Box::<str>::from);
     let archived = OptTimestamp::from_option(p["time"]["archived"].as_i64());
-    SessionInfo {
+    let mut session = SessionInfo {
         id: SharedStr::new(p["id"].as_str().unwrap_or("")),
         parent: intern_parent_opt(p["parentID"].as_str()),
         project: intern_project(p["projectID"].as_str().unwrap_or("")),
@@ -43,7 +41,9 @@ pub fn parse_session(p: &Value) -> SessionInfo {
         outcome,
         cold: SessionCold::pack(revert, custom_outcome, archived),
         browser: BrowserGrant::of(&p["permissions"]),
-    }
+    };
+    session.set_workspace_id(p["location"]["workspaceID"].as_str().map(str::to_owned));
+    session
 }
 
 pub fn parse_sessions(v: &Value) -> Vec<SessionInfo> {
@@ -76,16 +76,8 @@ fn parse_part(c: &Value) -> Option<Part> {
         "reasoning" => {
             let completed = OptTimestamp::from_option(c["time"]["completed"].as_i64());
             let raw = c["text"].as_str().unwrap_or("");
-            let text = if completed.is_some() {
-                ReasoningText::settled(raw)
-            } else {
-                ReasoningText::live(raw.to_owned())
-            };
-            Part::Reasoning {
-                text,
-                started: i(&c["time"]["created"]),
-                completed,
-            }
+            let text = if completed.is_some() { ReasoningText::settled(raw) } else { ReasoningText::live(raw.to_owned()) };
+            Part::Reasoning { text, started: i(&c["time"]["created"]), completed }
         }
         "tool" => {
             let name = c["name"].as_str().unwrap_or("");
@@ -104,13 +96,7 @@ fn parse_part(c: &Value) -> Option<Part> {
                 ran,
                 settled,
             );
-            Part::tool(
-                c["id"].as_str().unwrap_or(""),
-                name,
-                status,
-                parse_attachments(content),
-                payload,
-            )
+            Part::tool(c["id"].as_str().unwrap_or(""), name, status, parse_attachments(content), payload)
         }
         _ => return None,
     })
@@ -161,8 +147,7 @@ pub fn parse_message(m: &Value) -> Option<Message> {
         }
         "shell" => Message::Note {
             text: format!("$ {}", s(&m["command"])),
-            failed: m["status"] == "timeout"
-                || (m["status"] == "exited" && m["exit"].as_i64().is_some_and(|e| e != 0)),
+            failed: m["status"] == "timeout" || (m["status"] == "exited" && m["exit"].as_i64().is_some_and(|e| e != 0)),
             step: Box::new(tool::shell_step(&id, m)),
             id,
         },
@@ -171,11 +156,7 @@ pub fn parse_message(m: &Value) -> Option<Message> {
     })
 }
 
-pub(super) fn assistant_of(
-    m: &Value,
-    mut parts: Vec<Part>,
-    text_phases: Vec<(usize, TextPhase)>,
-) -> Assistant {
+pub(super) fn assistant_of(m: &Value, mut parts: Vec<Part>, text_phases: Vec<(usize, TextPhase)>) -> Assistant {
     let completed = m["time"]["completed"].as_i64();
     if completed.is_some() {
         for p in &mut parts {
@@ -194,10 +175,7 @@ pub(super) fn assistant_of(
         changed: strings(&m["snapshot"]["files"]),
         tokens_overflow: None,
     };
-    let tokens = PackedTokens::pack_with_cold(
-        m["tokens"].is_object().then(|| Tokens::parse(&m["tokens"])),
-        &mut cold,
-    );
+    let tokens = PackedTokens::pack_with_cold(m["tokens"].is_object().then(|| Tokens::parse(&m["tokens"])), &mut cold);
     Assistant {
         id: s(&m["id"]),
         completed: OptTimestamp::from_option(completed),
@@ -222,10 +200,8 @@ fn quoted_text(id: &str, text: String, metadata: &Value) -> (String, bool) {
         return (text, true);
     }
     let refs: Vec<String> = refs.iter().map(|r| format!("Attached file: `{}`", r.path)).collect();
-    let typed = [false, true]
-        .into_iter()
-        .find_map(|legacy| crate::quote::typed_text(&text, &refs, &comments, legacy))
-        .map(str::to_owned);
+    let typed =
+        [false, true].into_iter().find_map(|legacy| crate::quote::typed_text(&text, &refs, &comments, legacy)).map(str::to_owned);
     set_user_comments(id, comments);
     match typed {
         Some(typed) => (typed, true),
@@ -236,14 +212,13 @@ fn quoted_text(id: &str, text: String, metadata: &Value) -> (String, bool) {
 /// Messages in chronological order from one `desc` page.
 pub fn parse_messages(v: &Value) -> Vec<Message> {
     let mut list: Vec<&Value> = v["data"].as_array().into_iter().flatten().collect();
-    list.sort_by(|a, b| {
-        (i(&a["time"]["created"]), a["id"].as_str())
-            .cmp(&(i(&b["time"]["created"]), b["id"].as_str()))
-    });
+    list.sort_by(|a, b| (i(&a["time"]["created"]), a["id"].as_str()).cmp(&(i(&b["time"]["created"]), b["id"].as_str())));
     let mut out: Vec<Message> = list.into_iter().filter_map(parse_message).collect();
     let last = out.len().saturating_sub(1);
     for (idx, m) in out.iter_mut().enumerate() {
-        if idx < last && let Message::User { text, .. } = m {
+        if idx < last
+            && let Message::User { text, .. } = m
+        {
             text.settle();
         }
     }

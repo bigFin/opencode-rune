@@ -9,10 +9,11 @@ const MAX_ROWS: usize = 1024;
 const MAX_PAGES: usize = 64;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 512;
+const DATA_BYTES: usize = MAX_BYTES - 2 * MAX_ERROR_BYTES;
 const LIMIT: &str = "External session limit reached. Select a project or refresh to narrow the list.";
 
 #[derive(Clone, PartialEq, Eq)]
-struct Target {
+pub(super) struct Target {
     backend: String,
     directory: String,
 }
@@ -39,8 +40,35 @@ struct Listing {
     name: String,
     // Also needed for manual attach on empty, final and unlistable pages.
     account: Option<String>,
+    status: Status,
     pagination: Pagination,
     entries: Vec<ExternalEntry>,
+}
+
+#[derive(PartialEq)]
+enum Status {
+    Pending,
+    Failed,
+    Listed,
+    Manual,
+}
+
+pub(super) enum Account {
+    Known(Option<String>),
+    Retry(Expected),
+}
+
+#[derive(Clone)]
+pub(super) enum Expected {
+    Unknown,
+    // A known absent token must still compare unequal to a newly issued token.
+    Known(Option<String>),
+}
+
+impl Expected {
+    pub(super) fn changed(&self, fresh: &Option<String>) -> bool {
+        matches!(self, Self::Known(old) if old != fresh)
+    }
 }
 
 impl Listing {
@@ -153,7 +181,10 @@ impl ExternalSessions {
                 + s.directories.iter().map(String::capacity).sum::<usize>()
         });
         let listing = self.state.listing().map_or(0, |_| arc_header + size_of::<Attempt>());
-        let data = self.state.data().map_or(0, |d| size_of::<ReadyData>() + d.bytes());
+        let data = match &self.state {
+            State::Loading { incoming: data, .. } | State::Ready { data, .. } => size_of::<ReadyData>() + data.bytes(),
+            _ => 0,
+        };
         let pending = self.state.opening().map_or(0, |p| size_of::<OpenPending>() + p.key.capacity());
         let failure = match &self.state {
             State::Failed { message, .. } => message.capacity(),
@@ -184,6 +215,7 @@ pub(crate) struct ReadyData {
     pub partial_error: Option<String>,
     pub open_error: Option<String>,
     listings: Vec<Listing>,
+    discovery: Discovery,
 }
 
 impl ReadyData {
@@ -196,12 +228,36 @@ impl ReadyData {
     pub fn has_more(&self, backend: Option<&str>) -> bool {
         self.listings.iter().any(|l| matches!(l.pagination, Pagination::More { .. }) && backend.is_none_or(|b| l.target.backend == b))
     }
-    pub(super) fn account_context(&self, backend: &str, directory: &str) -> Option<&str> {
-        self.listings.iter().find(|l| l.target.backend == backend && l.target.directory == directory)?.account.as_deref()
+    pub(super) fn account(&self, backend: &str, directory: &str) -> Result<Account, String> {
+        let listing = self
+            .listings
+            .iter()
+            .find(|l| l.target.backend == backend && l.target.directory == directory)
+            .ok_or("Refresh to discover this harness.")?;
+        match listing.status {
+            Status::Failed => Ok(Account::Retry(self.discovery.expected(&listing.target))),
+            Status::Pending => Err("Still checking this harness. Try again when discovery finishes.".into()),
+            _ => Ok(Account::Known(listing.account.clone())),
+        }
     }
-    pub(super) fn same_accounts(&self, other: &Self) -> bool {
-        self.listings.len() == other.listings.len()
-            && self.listings.iter().all(|l| other.listings.iter().any(|r| l.target == r.target && l.account == r.account))
+    pub(super) fn for_discovery(previous: Option<Box<Self>>) -> Box<Self> {
+        let mut incoming = Box::<Self>::default();
+        // Retain comparison keys only. Old rows, cursors and errors must not be
+        // rendered or become actionable while the replacement is in flight.
+        if let Some(mut old) = previous {
+            // Each comparison replaces a larger, already budgeted Listing. Move
+            // failed targets' tokens too, rather than copying them on every retry.
+            incoming.discovery.previous = Vec::with_capacity(old.listings.len());
+            for l in old.listings {
+                let expected = match l.status {
+                    Status::Listed | Status::Manual => Expected::Known(l.account),
+                    _ => old.discovery.take(&l.target).map_or(Expected::Unknown, |(_, value)| value),
+                };
+                incoming.discovery.previous.push((l.target, expected));
+            }
+            debug_assert!(incoming.bytes() <= DATA_BYTES);
+        }
+        incoming
     }
     pub(super) fn requests(&self, backend: Option<&str>) -> Vec<Request> {
         self.listings
@@ -212,7 +268,8 @@ impl ReadyData {
             .collect()
     }
     pub(super) fn bytes(&self) -> usize {
-        self.listings.capacity() * size_of::<Listing>()
+        self.discovery.bytes()
+            + self.listings.capacity() * size_of::<Listing>()
             + self.listings.iter().map(Listing::bytes).sum::<usize>()
             + optional_bytes(&self.partial_error)
             + optional_bytes(&self.open_error)
@@ -221,7 +278,7 @@ impl ReadyData {
     }
     fn append(&mut self, index: usize, page: AcpSessionList) {
         let rows = MAX_ROWS.saturating_sub(self.count());
-        let bytes = MAX_BYTES.saturating_sub(self.bytes());
+        let bytes = DATA_BYTES.saturating_sub(self.bytes());
         if let Err(limit) = self.listings[index].append(page, rows, bytes) {
             self.record_partial_error(limit.to_owned());
         }
@@ -249,6 +306,10 @@ impl ReadyData {
                 Reply::Page(page) => self.append(index, page),
                 // A target-local failure owns neither the cursor nor a concurrent open.
                 Reply::Failed(error) => self.record_partial_error(error),
+                Reply::Limited => {
+                    self.listings[index].pagination = Pagination::End;
+                    self.partial_error = Some(LIMIT.to_owned());
+                }
             }
         }
         Ok(())
@@ -280,13 +341,27 @@ pub(super) enum Reset {
     Failed(String),
 }
 
-/// The first-page fetch never automatically retries, even if a fresh request also returns 400.
+/// InvalidRequestError also covers malformed IDs and sessions that no longer exist.
 pub(super) fn failure(err: WireError) -> Result<String, Reset> {
-    match AcpErrorKind::from(&err) {
-        AcpErrorKind::Transient => Ok(explanation(err)),
-        AcpErrorKind::InvalidRequest => Err(Reset::Restart),
-        _ => Err(Reset::Failed(explanation(err))),
+    if err.status() == Some(401) {
+        return Err(Reset::Failed(explanation(err)));
     }
+    if AcpErrorKind::from(&err) == AcpErrorKind::InvalidRequest {
+        let message = err.message().unwrap_or_default().to_ascii_lowercase();
+        if ["account context", "accountcontext", "account"].iter().any(|subject| {
+            message.split_once(subject).is_some_and(|(before, after)| {
+                before.ends_with("stale ")
+                    || [" changed", " has changed", " mismatch", " does not match", " no longer matches", " is stale"]
+                        .iter()
+                        .any(|reason| after.starts_with(reason))
+            })
+        })
+        {
+            return Err(Reset::Restart);
+        }
+        return Ok("Check the session ID, harness and project, or refresh the session list.".into());
+    }
+    Ok(explanation(err))
 }
 
 fn explanation(err: WireError) -> String {
@@ -300,106 +375,229 @@ fn explanation(err: WireError) -> String {
     }
 }
 
-pub(super) fn fetch(server: &Server, directories: &[String], live: &Weak<Attempt>) -> Result<AcpEndpoint<Box<ReadyData>>, String> {
-    let mut data = Box::<ReadyData>::default();
-    let mut supported = directories.is_empty();
-    let mut any_session_ok = false;
-    let mut forbidden_error: Option<String> = None;
-    let mut backend_ids = HashSet::new();
-    let mut listable = HashSet::new();
-    let mut unlistable = HashSet::new();
-    let mut targets = 0;
-    'dirs: for dir in directories {
-        if live.strong_count() == 0 {
-            break;
+const PARALLEL: usize = 4;
+
+// Only the UI thread advances these indices. Listings are append-only, so later
+// discovery cannot renumber an outstanding page or disturb a pending open.
+#[derive(Default)]
+struct Discovery {
+    directory: usize,
+    listing: usize,
+    active: usize,
+    supported: bool,
+    previous: Vec<(Target, Expected)>,
+}
+
+impl Discovery {
+    fn expected(&self, target: &Target) -> Expected {
+        self.previous.iter().find(|(t, _)| t == target).map_or(Expected::Unknown, |(_, value)| value.clone())
+    }
+
+    fn take(&mut self, target: &Target) -> Option<(Target, Expected)> {
+        let index = self.previous.iter().position(|(t, _)| t == target)?;
+        Some(self.previous.swap_remove(index))
+    }
+
+    fn bytes(&self) -> usize {
+        self.previous.capacity() * size_of::<(Target, Expected)>()
+            + self.previous.iter().map(|(t, account)| {
+                let token = match account {
+                    Expected::Known(value) => optional_bytes(value),
+                    Expected::Unknown => 0,
+                };
+                t.backend.capacity() + t.directory.capacity() + token
+            }).sum::<usize>()
+    }
+}
+
+impl ExternalSessions {
+    pub(super) fn account_changed(&mut self, backend: &str) {
+        if self.backend_filter.as_deref() == Some(backend) {
+            self.backend_filter = None;
         }
-        let backends = match server.list_acp_backends(Some(dir)) {
-            Ok(AcpEndpoint::Supported(backends)) => backends,
-            Ok(AcpEndpoint::Unsupported) => continue,
-            Err(err) if err.status() == Some(403) => {
-                let reason = explanation(err);
-                forbidden_error.get_or_insert_with(|| reason.clone());
-                data.record_partial_error(format!("{dir}: {reason}"));
-                continue;
+        if self.attach_backend.as_deref() == Some(backend) {
+            self.attach_backend = None;
+            self.attach_input = TextEdit::default();
+        }
+    }
+}
+
+pub(super) enum Query {
+    Catalog(String),
+    First(usize, Target),
+}
+
+pub(super) enum Answer {
+    Catalog(String, Result<AcpEndpoint<Vec<AcpBackend>>, WireError>),
+    First(usize, Result<AcpSessionList, WireError>),
+}
+
+impl Query {
+    pub(super) fn run(self, server: &Server) -> Answer {
+        match self {
+            Self::Catalog(dir) => {
+                let result = server.list_acp_backends(Some(&dir));
+                Answer::Catalog(dir, result)
             }
-            Err(err) => {
-                data.record_partial_error(format!("{dir}: {}", explanation(err)));
-                continue;
-            }
-        };
-        supported = true;
-        let mut local_ids = HashSet::new();
-        for backend in backends.into_iter().filter(|b| local_ids.insert(b.id.clone())) {
-            if live.strong_count() == 0 {
-                break 'dirs;
-            }
-            let entry_overhead = size_of::<Listing>() + 2 * size_of::<AcpBackend>() + 3 * backend_bytes(&backend) + dir.len();
-            if targets == MAX_TARGETS || data.bytes().saturating_add(entry_overhead) > MAX_BYTES {
-                data.record_partial_error(LIMIT.to_owned());
-                break 'dirs;
-            }
-            targets += 1;
-            match server.list_acp_sessions(&backend.id, dir, None) {
-                Ok(mut page) => {
-                    if data.bytes() + entry_overhead + optional_bytes(&page.account_context) > MAX_BYTES {
-                        data.record_partial_error(LIMIT.to_owned());
-                        break 'dirs;
+            Self::First(index, target) => Answer::First(index, server.list_acp_sessions(&target.backend, &target.directory, None)),
+        }
+    }
+}
+
+impl ReadyData {
+    pub fn discovering(&self) -> bool {
+        self.discovery.active != 0
+    }
+
+    pub(super) fn schedule(&mut self, scope: &Scope, attempt: Attempt) -> Effects<Effect> {
+        let mut effects = Effects::none();
+        let d = &mut self.discovery;
+        while d.active < PARALLEL {
+            let query = if let Some(dir) = scope.directories.get(d.directory) {
+                d.directory += 1;
+                Query::Catalog(dir.clone())
+            } else if let Some(listing) = self.listings.get(d.listing) {
+                d.listing += 1;
+                Query::First(d.listing - 1, listing.target.clone())
+            } else {
+                break;
+            };
+            d.active += 1;
+            effects.push(Effect::Load { scope: scope.clone(), attempt, query });
+        }
+        effects
+    }
+
+    fn receive(&mut self, answer: Answer) {
+        self.discovery.active -= 1;
+        match answer {
+            Answer::Catalog(_, Ok(AcpEndpoint::Unsupported)) => {}
+            Answer::Catalog(dir, Err(err)) => self.record_partial_error(format!("{dir}: {}", explanation(err))),
+            Answer::Catalog(dir, Ok(AcpEndpoint::Supported(backends))) => {
+                self.discovery.supported = true;
+                for backend in backends {
+                    if self.listings.iter().any(|l| l.target.directory == dir && l.target.backend == backend.id) {
+                        continue;
                     }
-                    any_session_ok = true;
-                    if backend_ids.insert(backend.id.clone()) {
-                        data.backends.reserve_exact(1);
-                        data.backends.push(backend.clone());
+                    let cost = size_of::<Listing>() + size_of::<AcpBackend>() + 2 * backend_bytes(&backend) + dir.len();
+                    if self.listings.len() == MAX_TARGETS || self.bytes() + cost > DATA_BYTES {
+                        self.record_partial_error(LIMIT.into());
+                        break;
                     }
-                    if page.supports_list {
-                        listable.insert(backend.id.clone());
-                    } else {
-                        unlistable.insert(backend.id.clone());
+                    if !self.backends.iter().any(|b| b.id == backend.id) {
+                        self.backends.reserve_exact(1);
+                        self.backends.push(backend.clone());
                     }
-                    let index = data.listings.len();
-                    data.listings.reserve_exact(1);
-                    data.listings.push(Listing {
+                    self.listings.reserve_exact(1);
+                    self.listings.push(Listing {
                         target: Target { backend: backend.id, directory: dir.clone() },
                         name: backend.name,
-                        account: page.account_context.take(),
+                        status: Status::Pending,
+                        account: None,
                         pagination: Pagination::End,
                         entries: Vec::new(),
                     });
-                    data.append(index, page);
                 }
-                Err(err) if err.status() == Some(403) => {
-                    let reason = explanation(err);
-                    forbidden_error.get_or_insert_with(|| reason.clone());
-                    data.record_partial_error(format!("{} ({dir}): {reason}", backend.name));
+            }
+            Answer::First(i, Err(err)) => {
+                let l = &mut self.listings[i];
+                l.status = Status::Failed;
+                let message = format!("{} ({}): {}", l.name, l.target.directory, explanation(err));
+                self.record_partial_error(message);
+            }
+            Answer::First(i, Ok(mut page)) => {
+                if self.bytes() + optional_bytes(&page.account_context) > DATA_BYTES {
+                    self.listings[i].status = Status::Failed;
+                    self.record_partial_error(LIMIT.into());
+                    return;
                 }
-                Err(err) => {
-                    data.record_partial_error(format!("{} ({dir}): {}", backend.name, explanation(err)));
+                let l = &mut self.listings[i];
+                l.account = page.account_context.take();
+                l.status = if page.supports_list { Status::Listed } else { Status::Manual };
+                let id = &self.listings[i].target.backend;
+                if page.supports_list {
+                    self.unlistable_backends.retain(|b| b.id != *id);
+                } else if !self.unlistable_backends.iter().any(|b| b.id == *id)
+                    && !self.listings.iter().any(|l| l.target.backend == *id && l.status == Status::Listed)
+                    && let Some(b) = self.backends.iter().find(|b| b.id == *id)
+                    && self.bytes() + size_of::<AcpBackend>() + backend_bytes(b) <= DATA_BYTES
+                {
+                    self.unlistable_backends.reserve_exact(1);
+                    self.unlistable_backends.push(b.clone());
                 }
+                self.append(i, page);
             }
         }
     }
-    if !supported || (!any_session_ok && data.partial_error.is_some()) {
-        if let Some(reason) = forbidden_error {
-            return Err(reason);
+}
+
+impl State {
+    pub(super) fn discovered(&mut self, seq: &mut Seq, scope: Scope, attempt: Attempt, answer: Answer) -> Effects<Effect> {
+        // Authentication belongs to the server, not one directory. Retire the
+        // generation before scheduling any more work or publishing another row.
+        if let Answer::Catalog(_, Err(err)) | Answer::First(_, Err(err)) = &answer
+            && err.status() == Some(401)
+        {
+            return self.reset(seq, scope, Reset::Failed(explanation(err.clone())));
         }
-        return data.partial_error.map_or(Ok(AcpEndpoint::Unsupported), Err);
-    }
-    let pending_unlistable: Vec<AcpBackend> =
-        data.backends.iter().filter(|b| unlistable.contains(&b.id) && !listable.contains(&b.id)).cloned().collect();
-    for backend in pending_unlistable {
-        let cost = size_of::<AcpBackend>() + backend_bytes(&backend);
-        if data.bytes().saturating_add(cost) > MAX_BYTES {
-            data.record_partial_error(LIMIT.to_owned());
-            break;
+        let first = matches!(answer, Answer::First(..));
+        let data = match self {
+            Self::Loading { incoming, .. } => incoming,
+            Self::Ready { data, .. } => data,
+            _ => unreachable!(),
+        };
+        // Compare before admission so replacing a large token doesn't require
+        // space for two copies. Failed requests keep their retry guard charged.
+        let comparison = match &answer {
+            Answer::First(i, Ok(page)) => data.discovery.take(&data.listings[*i].target)
+                .map(|(target, expected)| (*i, target, expected.changed(&page.account_context), expected)),
+            _ => None,
+        };
+        data.receive(answer);
+        let mut effects = data.schedule(&scope, attempt);
+        if let Some((i, target, changed, expected)) = comparison {
+            if changed {
+                effects.push(Effect::AccountChanged(target.backend));
+            } else if data.listings[i].status == Status::Failed {
+                // An over-budget page was rejected. Keep the original binding.
+                data.discovery.previous.push((target, expected));
+            }
         }
-        data.unlistable_backends.reserve_exact(1);
-        data.unlistable_backends.push(backend);
+        if !data.discovering() {
+            data.discovery.previous.retain(|(target, _)| {
+                if data.listings.iter().any(|l| l.target == *target) {
+                    return true;
+                }
+                effects.push(Effect::AccountChanged(target.backend.clone()));
+                false
+            });
+            data.discovery.previous.shrink_to_fit();
+        }
+        // Publish as soon as one harness answers. Later replies only extend this
+        // generation's data; they never replace the user's open or pagination job.
+        if (first || !data.discovering())
+            && let Self::Loading { incoming, listing, .. } = self
+        {
+            let data = std::mem::take(incoming);
+            *self = if data.backends.is_empty()
+                && let Some(message) = data.partial_error.as_ref()
+            {
+                Self::Failed { scope, message: message.clone() }
+            } else if !data.discovery.supported {
+                Self::Unsupported { scope }
+            } else {
+                Self::Ready { scope, listing: listing.clone(), data, load_more: None, open: None }
+            };
+        }
+        effects.push(Effect::Redraw);
+        effects
     }
-    Ok(AcpEndpoint::Supported(data))
 }
 
 pub(super) enum Reply {
     Page(AcpSessionList),
     Failed(String),
+    Limited,
 }
 
 pub(super) type Batch = Result<Vec<(usize, Reply)>, Reset>;
@@ -412,12 +610,7 @@ pub(super) fn fetch_more(server: &Server, requests: Vec<Request>, live: &Weak<At
         .map(|request| {
             let target = request.target;
             let result = match server.list_acp_sessions(&target.backend, &target.directory, Some(&request.cursor)) {
-                // A directory can disable ACP independently. Even a lone remaining
-                // cursor says nothing about other listings or a pending open.
-                Err(err) if err.status() == Some(403) => {
-                    Reply::Failed(format!("{} ({}): {}", target.backend, target.directory, explanation(err)))
-                }
-                Err(err) => Reply::Failed(failure(err)?),
+                Err(err) => Reply::Failed(format!("{} ({}): {}", target.backend, target.directory, failure(err)?)),
                 // Compare the exact token from this target's request, including None vs Some("").
                 // Never accept the changed account's cursor page, even if the IDs overlap.
                 Ok(page) if request.account != page.account_context => return Err(Reset::Restart),
@@ -427,7 +620,7 @@ pub(super) fn fetch_more(server: &Server, requests: Vec<Request>, live: &Weak<At
                         + optional_bytes(&page.next_cursor)
                         + optional_bytes(&page.account_context);
                     if cost > remaining {
-                        return Err(Reset::Failed(LIMIT.to_owned()));
+                        return Ok((request.index, Reply::Limited));
                     }
                     remaining -= cost;
                     Reply::Page(page)

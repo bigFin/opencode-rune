@@ -3,9 +3,11 @@
 //! - `GET /api/experimental/acp/backends`
 //! - `GET /api/experimental/acp/backends/:backend/sessions`
 //! - `POST /api/experimental/acp/backends/:backend/sessions/open`
+//! - Session-scoped passive history, sync and local unbind (no payload or location envelope).
 
 use std::time::Duration;
 
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::{Server, encode_component};
@@ -16,7 +18,7 @@ use crate::wire_error::{WireError, WireKind};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AcpEndpoint<T> {
     Supported(T),
-    /// Server answered 404/405/501 on the route: external ACP endpoints are unavailable.
+    /// Missing experimental route.
     Unsupported,
 }
 
@@ -54,6 +56,144 @@ pub struct AcpOpenResult {
     pub backend_id: String,
     pub external_session_id: String,
     pub session: Box<crate::model::SessionInfo>,
+}
+
+/// Display-only data, never input to the native message or tool stores.
+/// `packages/schema/src/acp-history.ts`: null support means not negotiated yet.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct AcpHistory {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub supported: Option<bool>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub snapshot: Option<AcpHistorySnapshot>,
+    #[serde(rename = "syncedAt", default, deserialize_with = "present")]
+    pub synced_at: Option<f64>,
+}
+
+// optionalKey differs from NullOr: present fields must not be null.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct AcpHistorySnapshot {
+    pub version: u8,
+    pub entries: Vec<AcpHistoryEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AcpHistoryEntry {
+    User {
+        text: Box<str>,
+    },
+    Assistant {
+        text: Box<str>,
+    },
+    Thought {
+        text: Box<str>,
+    },
+    ToolCall {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: Box<str>,
+        title: Box<str>,
+        #[serde(default, deserialize_with = "present")]
+        status: Option<AcpToolStatus>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpToolStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct AcpUnbindResult {
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub detached: bool,
+}
+
+/// Unlike discovery, a session probe can confirm that a previously valid binding is gone.
+#[derive(Debug)]
+pub enum AcpSessionError {
+    Detached,
+    AccountMismatch,
+    AccessLost,
+    Unsupported,
+    Other(WireError),
+}
+
+impl From<WireError> for AcpSessionError {
+    fn from(e: WireError) -> Self {
+        match &e.kind {
+            WireKind::Status { status: 400, .. } if e.field.as_deref() == Some("accountContext") => Self::AccountMismatch,
+            WireKind::Status { status: 400, message: Some(m), .. } => {
+                let lower = m.to_ascii_lowercase();
+                if lower.contains("not bound to an external acp session") || lower.contains("not an external acp session") {
+                    Self::Detached
+                } else if e.field.as_deref() == Some("sessionID") && lower.contains("external acp session scope or ownership changed")
+                {
+                    Self::AccessLost
+                } else {
+                    Self::Other(e)
+                }
+            }
+            WireKind::Status { status: 404, tag: Some(_), .. } | WireKind::NotOpenCode { status: 401 | 403, .. } => Self::AccessLost,
+            _ if e.is_auth_or_redirect() => Self::AccessLost,
+            _ if is_acp_endpoint_unsupported(&e) => Self::Unsupported,
+            _ => Self::Other(e),
+        }
+    }
+}
+
+fn session_path(session_id: &str, action: &str) -> String {
+    format!("/api/experimental/acp/sessions/{}/{action}", encode_component(session_id))
+}
+
+impl Server {
+    /// Reads only the authorized cached snapshot; never negotiates with the harness.
+    pub fn get_acp_session_history(&self, session_id: &str) -> Result<AcpHistory, AcpSessionError> {
+        let path = session_path(session_id, "history");
+        parse_history("GET", &path, self.get_within(&path, Duration::from_secs(15)))
+    }
+
+    pub fn sync_acp_session_history(&self, session_id: &str) -> Result<AcpHistory, AcpSessionError> {
+        let path = session_path(session_id, "history/sync");
+        parse_history("POST", &path, self.post_acp_session(&path))
+    }
+
+    fn post_acp_session(&self, path: &str) -> Result<Value, WireError> {
+        self.write_raw("POST", path, Some(Vec::new()), Some(Duration::from_secs(60)))
+    }
+
+    pub fn unbind_acp_session(&self, session_id: &str) -> Result<AcpUnbindResult, AcpSessionError> {
+        let path = session_path(session_id, "unbind");
+        let value = self.post_acp_session(&path)?;
+        serde_json::from_value::<AcpUnbindResult>(value)
+            .ok()
+            .filter(|r| r.detached && r.session_id == session_id)
+            .ok_or_else(|| WireError::new("POST", &path, WireKind::Shape("Invalid ACP unbind response".into())).into())
+    }
+}
+
+fn parse_history(method: &'static str, path: &str, result: Result<Value, WireError>) -> Result<AcpHistory, AcpSessionError> {
+    serde_json::from_value::<AcpHistory>(result?)
+        .ok()
+        .filter(|history| {
+            history.snapshot.as_ref().is_none_or(|s| {
+                s.version == 1
+                    && !s
+                        .entries
+                        .iter()
+                        .any(|e| matches!(e, AcpHistoryEntry::ToolCall { tool_call_id, .. } if tool_call_id.is_empty()))
+            })
+        })
+        .ok_or_else(|| WireError::new(method, path, WireKind::Shape("Invalid ACP history response".into())).into())
 }
 
 pub fn is_acp_endpoint_unsupported(err: &WireError) -> bool {

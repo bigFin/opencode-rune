@@ -41,7 +41,10 @@ pub(crate) enum TailChange {
     None,
     /// A live delivery. `from` is the delivered row when it left the tray instead of a
     /// Pending row: it grows into the room the tray gives up.
-    Live { route: Route, from: Option<String> },
+    Live {
+        route: Route,
+        from: Option<String>,
+    },
     Page,
 }
 
@@ -65,12 +68,19 @@ pub struct StreamEvent {
 /// Whether a window already took what an event calls for once (a notification, a sound). Each
 /// window with the session's tab decides; the first to decide yes takes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Claim { #[default] Open, Taken }
+pub enum Claim {
+    #[default]
+    Open,
+    Taken,
+}
 
 impl Claim {
     /// `want`: this window would post it. The next state, and whether this window does.
     pub fn step(self, want: bool) -> (Claim, bool) {
-        match (self, want) { (Claim::Open, true) => (Claim::Taken, true), (state, _) => (state, false) }
+        match (self, want) {
+            (Claim::Open, true) => (Claim::Taken, true),
+            (state, _) => (state, false),
+        }
     }
 }
 
@@ -129,8 +139,14 @@ pub struct Done {
 /// project, a picker's list — opts a tail in.
 fn tail_event(ty: &str) -> bool {
     const PREFIXES: [&str; 8] = [
-        "session.text.", "session.reasoning.", "session.tool.", "session.shell.",
-        "session.step.", "session.execution.", "session.compaction.", "session.inbox.",
+        "session.text.",
+        "session.reasoning.",
+        "session.tool.",
+        "session.shell.",
+        "session.step.",
+        "session.execution.",
+        "session.compaction.",
+        "session.inbox.",
     ];
     PREFIXES.iter().any(|p| ty.starts_with(p))
         || matches!(ty, "session.retry.scheduled" | "session.user.message" | "session.prompted")
@@ -142,10 +158,20 @@ fn animates_transcript(ty: &str) -> bool {
         || ty.starts_with("session.compaction.")
         || matches!(
             ty,
-            "session.text.started" | "session.text.delta" | "session.text.ended"
-                | "session.reasoning.started" | "session.reasoning.delta" | "session.reasoning.ended"
-                | "session.tool.input.started" | "session.tool.called" | "session.tool.progress" | "session.tool.success" | "session.tool.failed"
-                | "session.shell.started" | "session.shell.ended" | "session.step.failed"
+            "session.text.started"
+                | "session.text.delta"
+                | "session.text.ended"
+                | "session.reasoning.started"
+                | "session.reasoning.delta"
+                | "session.reasoning.ended"
+                | "session.tool.input.started"
+                | "session.tool.called"
+                | "session.tool.progress"
+                | "session.tool.success"
+                | "session.tool.failed"
+                | "session.shell.started"
+                | "session.shell.ended"
+                | "session.step.failed"
         )
 }
 
@@ -157,7 +183,9 @@ fn is_shutdown_interrupt(ty: &str, data: &Value) -> bool {
     ty == "session.execution.interrupted" && data["reason"] == "shutdown"
 }
 
-fn event_ms(data: &Value, fallback: i64) -> i64 { data["eventCreated"].as_i64().unwrap_or(fallback) }
+fn event_ms(data: &Value, fallback: i64) -> i64 {
+    data["eventCreated"].as_i64().unwrap_or(fallback)
+}
 
 fn reply_request_id<'a>(ty: &str, data: &'a Value) -> &'a str {
     (if ty == "permission.replied" { &data["requestID"] } else { &data["id"] }).as_str().unwrap_or("")
@@ -174,29 +202,18 @@ impl App {
     /// A stream message into the server's copy, once (`windows::peer::heard`), keeping raw
     /// `session.tool.progress` metadata when `keep_tool_progress_meta` is true and lossless tool
     /// event wire data when `keep_tool_event_data` is true for any peer window.
-    pub(crate) fn apply_shared_for_peer(
-        &mut self,
-        m: Incoming,
-        keep_tool_progress_meta: bool,
-        keep_tool_event_data: bool,
-    ) -> Heard {
+    pub(crate) fn apply_shared_for_peer(&mut self, m: Incoming, keep_tool_progress_meta: bool, keep_tool_event_data: bool) -> Heard {
         match m {
-            Incoming::ToolProgress {
-                session_id,
-                assistant_message_id,
-                id,
-                location,
-                raw_metadata,
-                prepared,
-            } => self.apply_tool_progress_shared(
-                session_id,
-                assistant_message_id,
-                id,
-                location,
-                raw_metadata,
-                prepared,
-                keep_tool_progress_meta,
-            ),
+            Incoming::ToolProgress { session_id, assistant_message_id, id, location, raw_metadata, prepared } => self
+                .apply_tool_progress_shared(
+                    session_id,
+                    assistant_message_id,
+                    id,
+                    location,
+                    raw_metadata,
+                    prepared,
+                    keep_tool_progress_meta,
+                ),
             Incoming::ToolEvent(ev) => self.apply_tool_event_shared(ev, keep_tool_event_data),
             Incoming::Event { ty, mut data } => {
                 let done = self.apply_event_shared(&ty, &data);
@@ -213,7 +230,10 @@ impl App {
                     sound: Cell::default(),
                 })
             }
-            Incoming::Opened => { crate::reconnect::request_active(self, false); Heard::Message(Box::new(Incoming::Opened)) }
+            Incoming::Opened => {
+                crate::reconnect::request_active(self, false);
+                Heard::Message(Box::new(Incoming::Opened))
+            }
             // Arm per-server stream gaps before any post-resync delta in the same batch is applied
             // (crucial when deliberate lifecycle resyncs reopen at 0 ms without `Incoming::StreamDown`).
             Incoming::Reconnected => {
@@ -239,16 +259,20 @@ impl App {
 
     fn apply_transcript_event(&mut self, ty: &str, data: &Value, sid: &str, now: i64) -> (bool, bool) {
         let is_running = rune::Tracked::untracked(&self.running).contains(sid);
-        let Some(((applied, reread), child_summary)) = self.transcript_edits.edit_event_with_gap(&mut self.transcripts, sid, ty, data, is_running, |t, gapped| {
-            let (dirty, reread) = match gapped {
-                Some(gapped) => t.apply_caught_from(ty, data, now, gapped),
-                None => (t.apply_from(ty, data, now), false),
-            };
-            (dirty, (dirty.is_some(), reread))
-        }) else {
+        let Some(((applied, reread), child_summary)) =
+            self.transcript_edits.edit_event_with_gap(&mut self.transcripts, sid, ty, data, is_running, |t, gapped| {
+                let (dirty, reread) = match gapped {
+                    Some(gapped) => t.apply_caught_from(ty, data, now, gapped),
+                    None => (t.apply_from(ty, data, now), false),
+                };
+                (dirty, (dirty.is_some(), reread))
+            })
+        else {
             return (false, false);
         };
-        if reread { self.reload_session(sid); }
+        if reread {
+            self.reload_session(sid);
+        }
         (applied, child_summary)
     }
 
@@ -265,13 +289,19 @@ impl App {
         let running_child = ty == "session.execution.succeeded" && self.has_running_child(sid);
         let mut done = Done { status: self.apply_status(ty, data, sid), running_child, ..Done::default() };
         if ty.starts_with("session.inbox.") && !sid.is_empty() {
-            let in_inbox = |inboxes: &HashMap<String, opencode_kit::model::Inbox>, of: fn(&opencode_kit::model::Inbox, &str) -> bool| {
+            let in_inbox = |inboxes: &HashMap<String, opencode_kit::model::Inbox>,
+                            of: fn(&opencode_kit::model::Inbox, &str) -> bool| {
                 data["inboxID"].as_str().is_some_and(|id| inboxes.get(sid).is_some_and(|i| of(i, id)))
             };
-            let waiting = |i: &opencode_kit::model::Inbox, id: &str| i.waiting_notices().any(|n| n.id == id) || i.compaction.as_deref() == Some(id);
-            let delivered = |of: fn(&opencode_kit::model::Inbox, &str) -> bool| ty == "session.inbox.delivered" && in_inbox(&self.inboxes, of);
+            let waiting = |i: &opencode_kit::model::Inbox, id: &str| {
+                i.waiting_notices().any(|n| n.id == id) || i.compaction.as_deref() == Some(id)
+            };
+            let delivered =
+                |of: fn(&opencode_kit::model::Inbox, &str) -> bool| ty == "session.inbox.delivered" && in_inbox(&self.inboxes, of);
             done.queued_delivery = delivered(|i, id| i.queued().any(|item| item.id == id));
-            if done.queued_delivery && let Some(id) = data["inboxID"].as_str() {
+            if done.queued_delivery
+                && let Some(id) = data["inboxID"].as_str()
+            {
                 let item = self.inboxes.get(sid).and_then(|i| i.items.iter().find(|i| i.id == id));
                 done.queued_face = item.and_then(crate::queue::delivered_ends);
             }
@@ -285,9 +315,13 @@ impl App {
                 done.status |= self.resume_delivery(sid, data["inboxID"].as_str(), now);
             }
         }
-        if ty.starts_with("session.revert.") && !sid.is_empty() { (done.revert, done.reread_inbox) = self.apply_revert(ty, data, sid); }
+        if ty.starts_with("session.revert.") && !sid.is_empty() {
+            (done.revert, done.reread_inbox) = self.apply_revert(ty, data, sid);
+        }
         done.selected = self.apply_selected(ty, data, sid);
-        done.info = done.selected.as_ref().is_some_and(|s| s.has_durable) | self.apply_created(ty, data, sid, now) | self.apply_archive(ty, data, sid);
+        done.info = done.selected.as_ref().is_some_and(|s| s.has_durable)
+            | self.apply_created(ty, data, sid, now)
+            | self.apply_archive(ty, data, sid);
         if ty == "session.deleted" && !sid.is_empty() {
             let (removed, deleted, deleted_parent) = self.apply_deleted(sid);
             (done.info, done.deleted, done.deleted_parent) = (done.info | removed, deleted, deleted_parent);
@@ -321,7 +355,9 @@ impl App {
         {
             done.status |= self.resume_delivery(sid, data["messageID"].as_str(), now);
         }
-        if ty == "session.renamed" && let Some(title) = data["title"].as_str() && let Some(idx) = self.session_index(sid)
+        if ty == "session.renamed"
+            && let Some(title) = data["title"].as_str()
+            && let Some(idx) = self.session_index(sid)
             && rune::Tracked::untracked(&self.sessions)[idx].title.as_ref() != title
         {
             self.write_session_meta_at(idx, |s| s.title = Box::from(title));
@@ -329,19 +365,42 @@ impl App {
         }
         // The session runs in another folder now, and maybe another project (`session.moved` in
         // `packages/client/src/solid/data.ts`): its header, its panels and its location card follow.
-        if ty == "session.moved" && let Some(directory) = data["location"]["directory"].as_str() && let Some(idx) = self.session_index(sid) {
+        if ty == "session.moved"
+            && let Some(directory) = data["location"]["directory"].as_str()
+            && let Some(idx) = self.session_index(sid)
+        {
             let cur = &rune::Tracked::untracked(&self.sessions)[idx];
-            let (dir_diff, proj) = (cur.directory != directory, data["projectID"].as_str().filter(|p| !p.is_empty() && *p != cur.project));
-            if dir_diff { self.sessions[idx].directory = opencode_kit::model::intern_directory(directory); done.info = true; }
-            if let Some(project) = proj { self.sessions[idx].project = opencode_kit::model::intern_project(project); done.info = true; }
+            let (dir_diff, proj) =
+                (cur.directory != directory, data["projectID"].as_str().filter(|p| !p.is_empty() && *p != cur.project));
+            let workspace = data["location"]["workspaceID"].as_str();
+            if cur.workspace_id() != workspace {
+                self.sessions[idx].set_workspace_id(workspace.map(str::to_owned));
+                done.info = true;
+            }
+            if dir_diff {
+                self.sessions[idx].directory = opencode_kit::model::intern_directory(directory);
+                done.info = true;
+            }
+            if let Some(project) = proj {
+                self.sessions[idx].project = opencode_kit::model::intern_project(project);
+                done.info = true;
+            }
         }
         // A desktop attached to the session's browser, or the last one let it go (`data.ts`).
-        if ty == "session.permissions" && let Some(idx) = self.session_index(sid) {
+        if ty == "session.permissions"
+            && let Some(idx) = self.session_index(sid)
+        {
             let next = opencode_kit::model::BrowserGrant::of(&data["permissions"]);
-            if rune::Tracked::untracked(&self.sessions)[idx].browser != next { self.write_session_meta_at(idx, |s| s.browser = next); }
+            if rune::Tracked::untracked(&self.sessions)[idx].browser != next {
+                self.write_session_meta_at(idx, |s| s.browser = next);
+            }
         }
-        if crate::recent_page::reloads_on(ty, data) { self.schedule_recent_reload(); }
-        if ty == "project.updated" && let Some(updated) = opencode_kit::model::parse_project(data) {
+        if crate::recent_page::reloads_on(ty, data) {
+            self.schedule_recent_reload();
+        }
+        if ty == "project.updated"
+            && let Some(updated) = opencode_kit::model::parse_project(data)
+        {
             match self.projects.iter_mut().find(|p| p.id == updated.id && updated.id != "global") {
                 Some(p) => *p = updated,
                 None => self.projects.push(updated),
@@ -350,17 +409,30 @@ impl App {
             done.project = true;
         }
         if matches!(ty, "project.removed" | "project.deleted" | "worktree.removed")
-            && let Some(dir) = data["directory"].as_str().or_else(|| data["worktree"].as_str()).or_else(|| data["path"].as_str()).map(str::to_owned).or_else(|| {
-                data["projectID"].as_str().or_else(|| data["id"].as_str()).and_then(|pid| self.projects.iter().find(|p| p.id == pid).map(|p| p.directory.clone()))
-            })
+            && let Some(dir) = data["directory"]
+                .as_str()
+                .or_else(|| data["worktree"].as_str())
+                .or_else(|| data["path"].as_str())
+                .map(str::to_owned)
+                .or_else(|| {
+                    data["projectID"]
+                        .as_str()
+                        .or_else(|| data["id"].as_str())
+                        .and_then(|pid| self.projects.iter().find(|p| p.id == pid).map(|p| p.directory.clone()))
+                })
         {
-            crate::plugin_host::workspace_removed(&crate::plugin_host::services::session::server_id(servers::runtime::active(self)), &dir);
+            crate::plugin_host::workspace_removed(
+                &crate::plugin_host::services::session::server_id(servers::runtime::active(self)),
+                &dir,
+            );
         }
         done
     }
 
     fn resume_delivery(&mut self, sid: &str, message: Option<&str>, now: i64) -> bool {
-        if !self.stops.has(sid) { return false; }
+        if !self.stops.has(sid) {
+            return false;
+        }
         let Some(started) = self.stops.resumed(sid, message, now) else { return false };
         self.start_execution(sid, started)
     }
@@ -394,7 +466,9 @@ impl App {
     fn apply_status(&mut self, ty: &str, data: &Value, sid: &str) -> bool {
         match ty {
             "session.execution.started" => {
-                if let Some(missing) = self.missing_ancestor(sid) { self.fetch_info(&missing); }
+                if let Some(missing) = self.missing_ancestor(sid) {
+                    self.fetch_info(&missing);
+                }
                 let started = event_ms(data, *self.now_ms);
                 // A bare start can still belong to the execution being stopped.
                 // After its terminal event even a promptless watch wake is new.
@@ -403,19 +477,26 @@ impl App {
                     self.stops.defer_start(sid, started);
                     return false;
                 }
-                if self.stops.confirmed(sid) { self.stops.forget(sid); }
+                if self.stops.confirmed(sid) {
+                    self.stops.forget(sid);
+                }
                 self.start_execution(sid, started)
             }
             // Background results can wake a session without a user prompt or inbox row
             // (packages/client/src/solid/data.ts). Some synthetic messages have no visible notice.
             "session.synthetic" if !sid.is_empty() => {
-                if self.stops.has(sid) { return self.resume_delivery(sid, None, event_ms(data, *self.now_ms)); }
+                if self.stops.has(sid) {
+                    return self.resume_delivery(sid, None, event_ms(data, *self.now_ms));
+                }
                 crate::rewind::take_back::forget(self, sid);
                 false
             }
-            "session.step.started" if !sid.is_empty() && !self.stops.pending(sid)
-                && !rune::Tracked::untracked(&self.running).contains(sid) => {
-                if self.stops.confirmed(sid) { self.stops.forget(sid); }
+            "session.step.started"
+                if !sid.is_empty() && !self.stops.pending(sid) && !rune::Tracked::untracked(&self.running).contains(sid) =>
+            {
+                if self.stops.confirmed(sid) {
+                    self.stops.forget(sid);
+                }
                 self.start_execution(sid, event_ms(data, *self.now_ms))
             }
             t if is_execution_ended(t) || t == "session.idle" => {
@@ -423,17 +504,23 @@ impl App {
                 let was = rune::Tracked::untracked(&self.running).contains(sid) && self.running.remove(sid);
                 crate::stop::confirmed(self, sid);
                 crate::rewind::take_back::run_ended(self, sid);
-                if is_shutdown_interrupt(ty, data) { return was; }
+                if is_shutdown_interrupt(ty, data) {
+                    return was;
+                }
                 if let Some(idx) = self.session_index(sid) {
                     let idle = opencode_kit::model::OptTimestamp::some(event_ms(data, *self.now_ms));
                     let outcome = ty.strip_prefix("session.execution.").or_else(|| data["outcome"].as_str());
                     self.write_session_meta_at(idx, |s| {
                         s.idle = idle;
-                        if outcome.is_some() { s.set_outcome(outcome); }
+                        if outcome.is_some() {
+                            s.set_outcome(outcome);
+                        }
                     });
                 }
                 // The server's own idle mark, like Desktop's re-read after a run ends.
-                if let Source::Live { requests: Some(r), .. } = &*self.source { r.send(Request::Info(sid.to_owned())).ok(); }
+                if let Source::Live { requests: Some(r), .. } = &*self.source {
+                    r.send(Request::Info(sid.to_owned())).ok();
+                }
                 // Reconcile pending requests when a run ends: interrupting a tool waiting on
                 // permission drops it in `Effect.ensuring` without emitting `permission.replied`
                 // (`packages/core/src/permission.ts:212`).
@@ -460,7 +547,11 @@ impl App {
                 changed
             }
             "permission.asked" | "form.created" => {
-                let parsed = if ty == "form.created" { opencode_kit::model::parse_form(data) } else { opencode_kit::model::parse_permission(data) };
+                let parsed = if ty == "form.created" {
+                    opencode_kit::model::parse_form(data)
+                } else {
+                    opencode_kit::model::parse_permission(data)
+                };
                 let Some(p) = parsed else { return false };
                 self.request_reads.note_sse(p.id());
                 self.add_pending(p)
@@ -469,8 +560,12 @@ impl App {
                 let rid = reply_request_id(ty, data);
                 let had_p = rune::Tracked::untracked(&self.pending).iter().any(|p| p.id() == rid);
                 let had_r = rune::Tracked::untracked(&self.requests).iter().any(|(_, r)| r == rid);
-                if had_p { self.pending.retain(|p| p.id() != rid); }
-                if had_r { self.requests.retain(|(_, r)| r != rid); }
+                if had_p {
+                    self.pending.retain(|p| p.id() != rid);
+                }
+                if had_r {
+                    self.requests.retain(|(_, r)| r != rid);
+                }
                 self.request_reads.forget_sse(rid);
                 crate::notifications::answered(self, rid);
                 had_p || had_r
@@ -485,15 +580,21 @@ impl App {
         let Some(next) = crate::rewind::reported(ty, data) else { return (false, false) };
         let (mut changed, mut reread_inbox) = (false, false);
         let boundary = next.clone();
-        if let Some(idx) = self.session_index(sid) && rune::Tracked::untracked(&self.sessions)[idx].revert() != next.as_deref() {
+        if let Some(idx) = self.session_index(sid)
+            && rune::Tracked::untracked(&self.sessions)[idx].revert() != next.as_deref()
+        {
             self.write_session_meta_at(idx, |info| info.set_revert(next));
             changed = true;
         }
-        if let Some(b) = boundary.as_deref() { self.unpack_cold_for_revert(sid, b); }
+        if let Some(b) = boundary.as_deref() {
+            self.unpack_cold_for_revert(sid, b);
+        }
         if ty == "session.revert.committed" {
             if let Some(to) = data["to"].as_str() {
                 self.note_unloaded_revert(sid, to);
-                if let Some(inbox) = self.inboxes.get_mut(sid) && !inbox.items.is_empty() {
+                if let Some(inbox) = self.inboxes.get_mut(sid)
+                    && !inbox.items.is_empty()
+                {
                     changed |= inbox.retain_items(|i| i.id.as_str() < to);
                     reread_inbox = true;
                 }
@@ -543,7 +644,9 @@ impl App {
     /// `root_of`, and family status know `parent` before the server read settles, then fetches the
     /// authoritative `SessionInfo` (`packages/client/src/solid/data.ts:901-905` calls `session.sync`).
     fn apply_created(&mut self, ty: &str, data: &Value, sid: &str, now: i64) -> bool {
-        if ty != "session.created" || sid.is_empty() { return false; }
+        if ty != "session.created" || sid.is_empty() {
+            return false;
+        }
         let Some(parent) = data["parentID"].as_str().filter(|p| !p.is_empty()) else { return false };
         if let Some(idx) = self.session_index(sid) {
             if rune::Tracked::untracked(&self.sessions)[idx].parent.is_none() {
@@ -575,12 +678,17 @@ impl App {
         match ty {
             "session.unarchived" => {
                 self.unarchive_session_locally(sid);
-                if self.session(sid).is_none() { self.fetch_info(sid); return false; }
+                if self.session(sid).is_none() {
+                    self.fetch_info(sid);
+                    return false;
+                }
                 true
             }
             "session.archived" => {
                 let Some(idx) = self.session_index(sid) else {
-                    if !data["parentID"].as_str().is_some_and(|p| !p.is_empty()) { crate::inbox_model::reset_archived(self); }
+                    if !data["parentID"].as_str().is_some_and(|p| !p.is_empty()) {
+                        crate::inbox_model::reset_archived(self);
+                    }
                     return false;
                 };
                 let at = opencode_kit::model::OptTimestamp::some(event_ms(data, *self.now_ms));

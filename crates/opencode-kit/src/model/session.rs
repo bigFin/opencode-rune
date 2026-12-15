@@ -40,28 +40,27 @@ impl SessionOutcome {
     }
 }
 
-/// Staged revert and non-standard outcome strings boxed out of [`SessionCold`] (`8 B` when `None`).
+/// Optional session details boxed out of [`SessionCold`]. Thin shared pointers keep the
+/// workspace ID and custom outcome in the same 16 bytes as the old boxed outcome.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SessionRare {
     /// The message a staged revert rewinds to (`revert.messageID`): it and everything after it is hidden.
     pub revert: Option<Box<str>>,
     /// Fallback string when [`SessionInfo::outcome`] is [`SessionOutcome::Custom`].
-    pub custom_outcome: Option<Box<str>>,
+    pub custom_outcome: Option<Arc<String>>,
+    pub workspace_id: Option<Arc<String>>,
 }
 
 impl SessionRare {
     pub const fn is_empty(&self) -> bool {
-        self.revert.is_none() && self.custom_outcome.is_none()
+        self.revert.is_none() && self.custom_outcome.is_none() && self.workspace_id.is_none()
     }
 
     pub fn pack(revert: Option<Box<str>>, custom_outcome: Option<Box<str>>) -> Option<Box<Self>> {
         if revert.is_none() && custom_outcome.is_none() {
             None
         } else {
-            Some(Box::new(Self {
-                revert,
-                custom_outcome,
-            }))
+            Some(Box::new(Self { revert, custom_outcome: custom_outcome.map(|s| Arc::new(s.into_string())), workspace_id: None }))
         }
     }
 }
@@ -80,17 +79,9 @@ impl SessionCold {
         self.archived.is_none() && self.rare.is_none()
     }
 
-    pub fn pack(
-        revert: Option<Box<str>>,
-        custom_outcome: Option<Box<str>>,
-        archived: OptTimestamp,
-    ) -> Option<Box<Self>> {
+    pub fn pack(revert: Option<Box<str>>, custom_outcome: Option<Box<str>>, archived: OptTimestamp) -> Option<Box<Self>> {
         let rare = SessionRare::pack(revert, custom_outcome);
-        if archived.is_none() && rare.is_none() {
-            None
-        } else {
-            Some(Box::new(Self { archived, rare }))
-        }
+        if archived.is_none() && rare.is_none() { None } else { Some(Box::new(Self { archived, rare })) }
     }
 }
 
@@ -171,28 +162,15 @@ impl BrowserGrant {
     /// What a session's `permissions`, as the server sends them, say: it leaves them out of a
     /// session that has none.
     pub fn of(permissions: &Value) -> Self {
-        let grant = |rule: &Value| {
-            rule["action"] == "browser" && rule["resource"] == "*" && rule["effect"] == "allow"
-        };
-        if permissions
-            .as_array()
-            .is_some_and(|rules| rules.iter().any(grant))
-        {
-            Self::Held
-        } else {
-            Self::Free
-        }
+        let grant = |rule: &Value| rule["action"] == "browser" && rule["resource"] == "*" && rule["effect"] == "allow";
+        if permissions.as_array().is_some_and(|rules| rules.iter().any(grant)) { Self::Held } else { Self::Free }
     }
 }
 
 impl SessionInfo {
     /// When it was last active: `time.updated`, else `time.created` (`updated ?? created`).
     pub fn active_ms(&self) -> i64 {
-        if self.updated > 0 {
-            self.updated
-        } else {
-            self.created
-        }
+        if self.updated > 0 { self.updated } else { self.created }
     }
 
     pub fn unread(&self) -> bool {
@@ -206,10 +184,7 @@ impl SessionInfo {
 
     #[inline]
     pub fn revert(&self) -> Option<&str> {
-        self.cold
-            .as_deref()
-            .and_then(|c| c.rare.as_deref())
-            .and_then(|r| r.revert.as_deref())
+        self.cold.as_deref().and_then(|c| c.rare.as_deref()).and_then(|r| r.revert.as_deref())
     }
 
     #[inline]
@@ -219,9 +194,7 @@ impl SessionInfo {
 
     #[inline]
     pub fn archived(&self) -> OptTimestamp {
-        self.cold
-            .as_deref()
-            .map_or(OptTimestamp::NONE, |c| c.archived)
+        self.cold.as_deref().map_or(OptTimestamp::NONE, |c| c.archived)
     }
 
     #[inline]
@@ -237,20 +210,22 @@ impl SessionInfo {
     #[inline]
     pub fn outcome_str(&self) -> Option<&str> {
         match self.outcome {
-            SessionOutcome::Custom => self
-                .cold
-                .as_deref()
-                .and_then(|c| c.rare.as_deref())
-                .and_then(|r| r.custom_outcome.as_deref()),
+            SessionOutcome::Custom => {
+                self.cold.as_deref().and_then(|c| c.rare.as_deref()).and_then(|r| r.custom_outcome.as_deref()).map(String::as_str)
+            }
             other => other.as_known_str(),
         }
     }
 
-    fn update_rare(
-        &mut self,
-        value: Option<Box<str>>,
-        slot: impl FnOnce(&mut SessionRare) -> &mut Option<Box<str>>,
-    ) {
+    pub fn workspace_id(&self) -> Option<&str> {
+        self.cold()?.rare.as_ref()?.workspace_id.as_deref().map(String::as_str)
+    }
+
+    pub fn set_workspace_id(&mut self, id: Option<String>) {
+        self.update_rare(id.map(Arc::new), |r| &mut r.workspace_id);
+    }
+
+    fn update_rare<T>(&mut self, value: Option<T>, slot: impl FnOnce(&mut SessionRare) -> &mut Option<T>) {
         if let Some(v) = value {
             let cold = self.cold.get_or_insert_with(Default::default);
             *slot(cold.rare.get_or_insert_with(Default::default)) = Some(v);
@@ -270,7 +245,7 @@ impl SessionInfo {
     pub fn set_outcome(&mut self, value: Option<&str>) {
         let (outcome, custom) = SessionOutcome::parse(value);
         self.outcome = outcome;
-        self.update_rare(custom, |r| &mut r.custom_outcome);
+        self.update_rare(custom.map(|s| Arc::new(s.into_string())), |r| &mut r.custom_outcome);
     }
 
     pub fn set_revert(&mut self, value: Option<String>) {

@@ -34,16 +34,11 @@ impl App {
         let now = *self.clock;
 
         let lists: &[crate::connect::PickerList] = match ty {
-            "provider.updated" => &[
-                crate::connect::PickerList::Providers,
-                crate::connect::PickerList::Models,
-            ],
+            "provider.updated" => &[crate::connect::PickerList::Providers, crate::connect::PickerList::Models],
             "model.updated" => &[crate::connect::PickerList::Models],
-            "config.updated" => &[
-                crate::connect::PickerList::Config,
-                crate::connect::PickerList::Providers,
-                crate::connect::PickerList::Models,
-            ],
+            "config.updated" => {
+                &[crate::connect::PickerList::Config, crate::connect::PickerList::Providers, crate::connect::PickerList::Models]
+            }
             "agent.updated" => &[crate::connect::PickerList::Agents],
             _ => &[],
         };
@@ -66,10 +61,13 @@ impl App {
         if matches!(ty, "credential.updated" | "credential.switched" | "integration.updated") {
             // `packages/client/src/solid/data.ts:1489-1520, 1572-1588`
             if ty == "credential.switched" {
-                let provider = ["integrationID", "providerID"]
-                    .into_iter()
-                    .find_map(|key| data[key].as_str().filter(|id| !id.is_empty()));
-                changed |= self.refresh_external_sessions_on_event(&server, provider, tx.as_deref_mut().unwrap_or(&mut Tx::default()));
+                // The history endpoint doesn't identify its provider. Retire every
+                // account-scoped read and cached preview on this server first.
+                changed |= crate::session::external_history::invalidate(self, &server);
+                let provider =
+                    ["integrationID", "providerID"].into_iter().find_map(|key| data[key].as_str().filter(|id| !id.is_empty()));
+                changed |=
+                    self.refresh_external_sessions_on_event(&server, provider, tx.as_deref_mut().unwrap_or(&mut Tx::default()));
             }
             if crate::connect::on_credential_or_integration_updated(
                 self,
@@ -77,7 +75,7 @@ impl App {
                 server_dir.as_deref(),
                 active_dir.as_deref(),
                 now,
-                tx,
+                tx.as_deref_mut(),
             ) {
                 changed = true;
             }
@@ -101,6 +99,8 @@ impl App {
             changed = true;
         }
         if ty == "config.updated" {
+            // Configured ACP launchers derive their account from command and environment.
+            changed |= self.external_config_updated(&server, loc, tx.unwrap_or(&mut Tx::default()));
             crate::settings::pages::extensions::on_config_updated(self);
             crate::settings::pages::project_extensions::on_updated(self, loc);
         }

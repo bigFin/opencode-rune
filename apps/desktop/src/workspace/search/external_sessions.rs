@@ -12,7 +12,7 @@ use rune::{TextEdit, Tracked, Tx};
 use crate::{App, Route, Source};
 
 mod pages;
-use pages::{Batch, ReadyData, Request, Reset, failure, fetch, fetch_more};
+use pages::{Account, Answer, Batch, Query, ReadyData, Request, Reset, failure, fetch_more};
 
 pub(crate) static EXTERNAL_SESSIONS: opencode_kernel::Slot<ExternalSessions> = opencode_kernel::Slot::new();
 
@@ -108,7 +108,7 @@ pub(crate) enum State {
     Loading {
         scope: Scope,
         listing: Arc<Attempt>,
-        previous: Option<Box<ReadyData>>,
+        incoming: Box<ReadyData>,
     },
     Ready {
         scope: Scope,
@@ -137,7 +137,7 @@ enum Event<'a> {
 }
 
 enum Completion {
-    Load(Result<AcpEndpoint<Box<ReadyData>>, String>),
+    Load(Answer),
     More(Batch),
     Open(Result<AcpOpenResult, String>),
     Invalidated(Reset),
@@ -149,19 +149,36 @@ struct OpenRequest {
     directory: String,
     id: String,
     title: Option<String>,
-    account_context: Option<String>,
+    account: Account,
     destination: Destination,
 }
 
 impl OpenRequest {
-    fn send(&self, server: &Server, attempt: Attempt, listing: Attempt) -> (Attempt, Completion) {
-        let result =
-            server.open_acp_session(&self.backend, &self.directory, &self.id, self.title.as_deref(), self.account_context.as_deref());
+    fn send(&self, server: &Server, attempt: Attempt, listing: Attempt, live: &Weak<Attempt>) -> (Attempt, Completion) {
+        let result = (|| {
+            // A failed listing is not proof that this server omits account tokens.
+            // Reacquire this exact target's context before posting a typed ID.
+            let account = match &self.account {
+                Account::Known(value) => value.clone(),
+                Account::Retry(expected) => {
+                    let fresh = server.list_acp_sessions(&self.backend, &self.directory, None)?.account_context;
+                    if expected.changed(&fresh) {
+                        return Ok(None);
+                    }
+                    fresh
+                }
+            };
+            if live.strong_count() == 0 {
+                return Ok(None);
+            }
+            server.open_acp_session(&self.backend, &self.directory, &self.id, self.title.as_deref(), account.as_deref()).map(Some)
+        })();
         match result {
-            Ok(opened) => (attempt, Completion::Open(Ok(opened))),
+            Ok(Some(opened)) => (attempt, Completion::Open(Ok(opened))),
+            Ok(None) => (listing, Completion::Invalidated(Reset::Restart)),
             Err(err) => match failure(err) {
                 Ok(message) => (attempt, Completion::Open(Err(message))),
-                // A refusal invalidates the whole listing, but never a newer refresh.
+                // Account invalidation belongs to this listing, never a newer refresh.
                 Err(reason) => (listing, Completion::Invalidated(reason)),
             },
         }
@@ -171,17 +188,25 @@ impl OpenRequest {
 enum Effect {
     Redraw,
     ResetControls,
-    Load { scope: Scope, attempt: Attempt },
+    AccountChanged(String),
+    Load { scope: Scope, attempt: Attempt, query: Query },
     More { scope: Scope, attempt: Attempt, targets: Vec<Request> },
     Open { scope: Scope, attempt: Attempt, listing: Attempt, request: Box<OpenRequest> },
-    Opened { session: Box<opencode_kit::model::SessionInfo>, destination: Destination },
+    Opened { opened: AcpOpenResult, destination: Destination },
 }
 
 impl State {
-    fn load(&mut self, seq: &mut Seq, scope: Scope, previous: Option<Box<ReadyData>>) -> Effect {
+    fn load(&mut self, seq: &mut Seq, scope: Scope, previous: Option<Box<ReadyData>>) -> Effects<Effect> {
         let attempt = seq.next();
-        *self = Self::Loading { scope: scope.clone(), listing: Arc::new(attempt), previous };
-        Effect::Load { scope, attempt }
+        let listing = Arc::new(attempt);
+        let mut incoming = ReadyData::for_discovery(previous);
+        if scope.directories.is_empty() {
+            *self = Self::Ready { scope, listing, data: incoming, load_more: None, open: None };
+            return Effects::one(Effect::ResetControls);
+        }
+        let effects = incoming.schedule(&scope, attempt);
+        *self = Self::Loading { scope, listing, incoming };
+        effects
     }
 
     // Only the state owns the listing. Jobs borrow its lifetime without keeping it alive
@@ -194,13 +219,16 @@ impl State {
     }
 
     // A single account may cover several directories. Retire both attempts and all row
-    // handles before rediscovery; unlike Refresh, never render the previous account.
+    // handles before rediscovery, including any provisional account comparisons.
     fn reset(&mut self, seq: &mut Seq, scope: Scope, reason: Reset) -> Effects<Effect> {
-        let mut effects = Effects::one(Effect::ResetControls);
-        match reason {
-            Reset::Restart => effects.push(self.load(seq, scope, None)),
-            Reset::Failed(message) => *self = Self::Failed { scope, message },
-        }
+        let mut effects = match reason {
+            Reset::Restart => self.load(seq, scope, None),
+            Reset::Failed(message) => {
+                *self = Self::Failed { scope, message };
+                Effects::none()
+            }
+        };
+        effects.push(Effect::ResetControls);
         effects
     }
 
@@ -216,7 +244,6 @@ impl State {
     pub fn data(&self) -> Option<&ReadyData> {
         match self {
             Self::Ready { data, .. } => Some(data),
-            Self::Loading { previous, .. } => previous.as_deref(),
             _ => None,
         }
     }
@@ -232,6 +259,7 @@ impl State {
         self.scope() == Some(scope)
             && match (self, result) {
                 (Self::Loading { listing, .. }, Completion::Load(_)) => **listing == attempt,
+                (Self::Ready { listing, data, .. }, Completion::Load(_)) => **listing == attempt && data.discovering(),
                 (Self::Ready { load_more: Some(want), .. }, Completion::More(_)) => *want == attempt,
                 (Self::Ready { open: Some(want), .. }, Completion::Open(_)) => want.attempt == attempt,
                 (Self::Ready { listing, .. }, Completion::Invalidated(_)) => **listing == attempt,
@@ -259,7 +287,7 @@ impl State {
                     Self::Ready { data, .. } => Some(data),
                     _ => None,
                 };
-                Effects::one(self.load(seq, scope, previous))
+                self.load(seq, scope, previous)
             }
             Event::LoadMore { scope, backend } => {
                 let Self::Ready { scope: current, data, load_more, .. } = self else { return Effects::none() };
@@ -288,29 +316,12 @@ impl State {
                     }
                 };
                 let attempt = seq.next();
-                *open = Some(Box::new(OpenPending {
-                    attempt,
-                    key: request.key.clone(),
-                    destination: request.destination,
-                }));
+                *open = Some(Box::new(OpenPending { attempt, key: request.key.clone(), destination: request.destination }));
                 data.open_error = None;
                 Effects::one(Effect::Open { scope, attempt, listing: **listing, request })
             }
             Event::Resolved { scope, attempt, result } if self.accepts(&scope, attempt, &result) => match result {
-                Completion::Load(result) => {
-                    let Self::Loading { listing, .. } = self else { unreachable!() };
-                    let listing = listing.clone();
-                    let controls = match (self.data(), &result) {
-                        (Some(old), Ok(AcpEndpoint::Supported(new))) if old.same_accounts(new) => Effect::Redraw,
-                        _ => Effect::ResetControls,
-                    };
-                    *self = match result {
-                        Ok(AcpEndpoint::Supported(data)) => Self::Ready { scope, listing, data, load_more: None, open: None },
-                        Ok(AcpEndpoint::Unsupported) => Self::Unsupported { scope },
-                        Err(message) => Self::Failed { scope, message },
-                    };
-                    Effects::one(controls)
-                }
+                Completion::Load(answer) => self.discovered(seq, scope, attempt, answer),
                 Completion::More(result) => {
                     let Self::Ready { data, load_more, .. } = self else { unreachable!() };
                     *load_more = None;
@@ -323,7 +334,7 @@ impl State {
                     let Self::Ready { data, open, .. } = self else { unreachable!() };
                     let Some(pending) = open.take() else { return Effects::none() };
                     match result {
-                        Ok(opened) => Effects::one(Effect::Opened { session: opened.session, destination: pending.destination }),
+                        Ok(opened) => Effects::one(Effect::Opened { opened, destination: pending.destination }),
                         Err(message) => {
                             data.set_open_error(message);
                             Effects::one(Effect::Redraw)
@@ -387,7 +398,7 @@ impl ExternalSessions {
             directory: directory.clone(),
             id: id.to_owned(),
             title: None,
-            account_context: data.account_context(backend, directory).map(str::to_owned),
+            account: data.account(backend, directory)?,
             destination: Destination::Attach,
         }))
     }
@@ -490,19 +501,34 @@ impl App {
             && self.step_external(Event::Invalidate(server), &mut Tx::default())
     }
 
+    pub(crate) fn external_config_updated(&mut self, server: &ServerKey, directory: Option<&str>, tx: &mut Tx) -> bool {
+        use opencode_servers::home::same_directory_key;
+        if let Some(dir) = directory.filter(|d| !d.trim().is_empty())
+            && let Some(scope) = self.kernel.slots.untracked(&EXTERNAL_SESSIONS).state.scope()
+            && !scope.directories.iter().any(|d| same_directory_key(d) == same_directory_key(dir))
+        {
+            return false;
+        }
+        self.refresh_external_sessions_on_event(server, None, tx)
+    }
+
     pub(crate) fn refresh_external_sessions_on_event(&mut self, server: &ServerKey, provider: Option<&str>, tx: &mut Tx) -> bool {
+        // Reconnection may hide a credential switch, even when Home isn't showing.
+        let history_changed = provider.is_none() && crate::session::external_history::invalidate(self, server);
         let state = &self.kernel.slots.untracked(&EXTERNAL_SESSIONS).state;
         if let Some(id) = provider {
             // Any in-flight discovery or refresh may discover a newly enabled provider,
             // so treat every Loading state as potentially affected before filtering Ready catalogs.
             let affected = matches!(state, State::Loading { .. })
-                || state.data().is_some_and(|data| data.backends.iter().any(|backend| backend.provider_id == id));
+                || state
+                    .data()
+                    .is_some_and(|data| data.discovering() || data.backends.iter().any(|backend| backend.provider_id == id));
             if !affected {
                 return false;
             }
         }
         if !self.invalidate_external_sessions(server) {
-            return false;
+            return history_changed;
         }
         // Hide old account rows immediately. Settings defers discovery until Home is active.
         self.poll_external_sessions(tx);
@@ -606,7 +632,10 @@ impl App {
             directory: entry.directory.clone(),
             id: entry.session.session_id.clone(),
             title: entry.session.title.clone(),
-            account_context: data.account_context(&entry.backend_id, &entry.directory).map(str::to_owned),
+            account: match data.account(&entry.backend_id, &entry.directory) {
+                Ok(account) => account,
+                Err(_) => return,
+            },
             destination: if background { Destination::Background } else { Destination::Foreground },
         };
         self.step_external(Event::Open { scope: scope.clone(), request: Ok(Box::new(request)) }, tx);
@@ -649,16 +678,19 @@ impl App {
             match effect {
                 Effect::Redraw => {}
                 Effect::ResetControls => self.kernel.slots.get_mut(&EXTERNAL_SESSIONS).reset_controls(),
-                Effect::Load { scope, attempt } => self.external_job(scope, move |server, scope, live| {
-                    (attempt, Completion::Load(fetch(server, &scope.directories, live)))
-                }),
+                Effect::AccountChanged(id) => self.kernel.slots.get_mut(&EXTERNAL_SESSIONS).account_changed(&id),
+                Effect::Load { scope, attempt, query } => {
+                    self.external_job(scope, move |server, _, _| (attempt, Completion::Load(query.run(server))))
+                }
                 Effect::More { scope, attempt, targets } => {
                     self.external_job(scope, move |server, _, live| (attempt, Completion::More(fetch_more(server, targets, live))))
                 }
                 Effect::Open { scope, attempt, listing, request } => {
-                    self.external_job(scope, move |server, _, _| request.send(server, attempt, listing));
+                    self.external_job(scope, move |server, _, live| request.send(server, attempt, listing, live));
                 }
-                Effect::Opened { session, destination } => {
+                Effect::Opened { opened, destination } => {
+                    crate::session::external_history::opened(self, &opened, tx);
+                    let session = opened.session;
                     // The job and accepted scope belong to the checked-out server. Its SSE create
                     // may already have landed; replace in place before either tab path reads it.
                     let id = session.id.clone();
